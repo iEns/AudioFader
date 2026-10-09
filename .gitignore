@@ -3,3 +3,4 @@
 .vscode/
 .DS_Store
 audiofader
+tests/test_trim
