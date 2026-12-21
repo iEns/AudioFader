@@ -118,6 +118,7 @@ void print_help(const char *program_name) {
 
     printf("SUPPORTED FORMATS:\n");
     printf("  - WAV PCM (uncompressed)\n");
+    printf("  - PCM fmt chunk size: 16 or 18 bytes\n");
     printf("  - Bit depths: 8, 16, 24, 32 bits\n");
     printf("  - Channels: mono or stereo\n\n");
 }
@@ -221,8 +222,11 @@ static void free_resolved_paths(audio_fader_context_t *ctx) {
 }
 
 int parse_options(int argc, char *argv[], audio_fader_context_t *ctx) {
-    /* Check for --help first (before minimum arg check) */
-    for (int i = 1; i < argc; i++) {
+    /* --help is honored in a positional slot (so `audiofader --help` and
+     * `audiofader in.wav --help` work) or as an option later on. It is not
+     * detected inside option values, so `--padstart --help` reports the
+     * missing value as an error instead of showing help. */
+    for (int i = 1; i <= 2 && i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0) {
             const char *program_name = get_program_name(argv[0]);
             print_title();
@@ -268,7 +272,7 @@ int parse_options(int argc, char *argv[], audio_fader_context_t *ctx) {
     /* Parse command-line options */
     for (int i = 3; i < argc; i++) {
         if (strcmp(argv[i], "--fadein") == 0) {
-            if (i + 1 >= argc || argv[i + 1][0] == '-') {
+            if (i + 1 >= argc) {
                 LOG_ERROR("Error: Option --fadein requires a numeric argument (milliseconds)\n");
                 goto error_cleanup;
             }
@@ -278,7 +282,7 @@ int parse_options(int argc, char *argv[], audio_fader_context_t *ctx) {
             }
             i++;
         } else if (strcmp(argv[i], "--fadeout") == 0) {
-            if (i + 1 >= argc || argv[i + 1][0] == '-') {
+            if (i + 1 >= argc) {
                 LOG_ERROR("Error: Option --fadeout requires a numeric argument (milliseconds)\n");
                 goto error_cleanup;
             }
@@ -288,7 +292,7 @@ int parse_options(int argc, char *argv[], audio_fader_context_t *ctx) {
             }
             i++;
         } else if (strcmp(argv[i], "--fadecurve") == 0) {
-            if (i + 1 >= argc || argv[i + 1][0] == '-') {
+            if (i + 1 >= argc) {
                 LOG_ERROR("Error: Option --fadecurve requires an argument (0=Linear, 1=Bezier, 2=Logarithmic)\n");
                 goto error_cleanup;
             }
@@ -298,7 +302,7 @@ int parse_options(int argc, char *argv[], audio_fader_context_t *ctx) {
             }
             i++;
         } else if (strcmp(argv[i], "--trimstart") == 0) {
-            if (i + 1 >= argc || argv[i + 1][0] == '-') {
+            if (i + 1 >= argc) {
                 LOG_ERROR("Error: Option --trimstart requires a numeric argument (0-100 percent)\n");
                 goto error_cleanup;
             }
@@ -308,7 +312,7 @@ int parse_options(int argc, char *argv[], audio_fader_context_t *ctx) {
             }
             i++;
         } else if (strcmp(argv[i], "--trimend") == 0) {
-            if (i + 1 >= argc || argv[i + 1][0] == '-') {
+            if (i + 1 >= argc) {
                 LOG_ERROR("Error: Option --trimend requires a numeric argument (0-100 percent)\n");
                 goto error_cleanup;
             }
@@ -318,7 +322,7 @@ int parse_options(int argc, char *argv[], audio_fader_context_t *ctx) {
             }
             i++;
         } else if (strcmp(argv[i], "--padstart") == 0) {
-            if (i + 1 >= argc || argv[i + 1][0] == '-') {
+            if (i + 1 >= argc) {
                 LOG_ERROR("Error: Option --padstart requires a numeric argument (milliseconds)\n");
                 goto error_cleanup;
             }
@@ -328,7 +332,7 @@ int parse_options(int argc, char *argv[], audio_fader_context_t *ctx) {
             }
             i++;
         } else if (strcmp(argv[i], "--padend") == 0) {
-            if (i + 1 >= argc || argv[i + 1][0] == '-') {
+            if (i + 1 >= argc) {
                 LOG_ERROR("Error: Option --padend requires a numeric argument (milliseconds)\n");
                 goto error_cleanup;
             }
@@ -337,6 +341,12 @@ int parse_options(int argc, char *argv[], audio_fader_context_t *ctx) {
                 goto error_cleanup;
             }
             i++;
+        } else if (strcmp(argv[i], "--help") == 0) {
+            const char *program_name = get_program_name(argv[0]);
+            free_resolved_paths(ctx);
+            print_title();
+            print_help(program_name);
+            return 2;  /* Help shown - not an error */
         } else if (strcmp(argv[i], "--force") == 0) {
             ctx->options.force_overwrite = 1;
         } else if (strcmp(argv[i], "--dry-run") == 0) {
@@ -355,7 +365,6 @@ int parse_options(int argc, char *argv[], audio_fader_context_t *ctx) {
             }
             ctx->options.verbosity = VERBOSITY_VERBOSE;
         } else {
-            /* --help is handled at start of parse_options */
             LOG_ERROR("Error: Unknown option: %s\n", argv[i]);
             LOG_ERROR("       Use --help to see available options\n");
             goto error_cleanup;

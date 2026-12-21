@@ -5,21 +5,34 @@
 
 # Project information
 PROJECT = audiofader
-VERSION = 1.0.3
+VERSION = 1.0.4
 
 # Source files (multi-file structure)
 SRCS = audiofader.c wav_io.c audio_processing.c options.c ui.c
 HDRS = common.h wav_io.h audio_processing.h options.h ui.h
 
 # Platform detection
-# Normalize Windows shells (MinGW/MSYS/Cygwin) so they use the Windows block.
+# Determine whether POSIX shell tools are available (MinGW/MSYS/Cygwin) so the
+# Windows block can pick recipes that match the shell actually running them.
+UNAME_RAW := $(shell uname -s 2>/dev/null)
 ifeq ($(OS),Windows_NT)
     UNAME_S := Windows
-else
-    UNAME_S := $(shell uname -s 2>/dev/null || echo Windows)
-    ifneq (,$(filter MINGW% MSYS% CYGWIN%,$(UNAME_S)))
-        UNAME_S := Windows
+    ifeq ($(UNAME_RAW),)
+        WIN_SHELL := cmd
+    else
+        WIN_SHELL := posix
     endif
+else
+    ifeq ($(UNAME_RAW),)
+        UNAME_S := Windows
+        WIN_SHELL := cmd
+    else
+        UNAME_S := $(UNAME_RAW)
+    endif
+endif
+ifneq (,$(filter MINGW% MSYS% CYGWIN%,$(UNAME_RAW)))
+    UNAME_S := Windows
+    WIN_SHELL := posix
 endif
 UNAME_M := $(shell uname -m 2>/dev/null || echo unknown)
 
@@ -65,8 +78,13 @@ ifeq ($(UNAME_S),Windows)
     CFLAGS_PLATFORM = -D_WIN32
     LDFLAGS =
     INSTALL_DIR = C:/Program Files/AudioFader
-    RM = del /Q
-    MKDIR = mkdir
+    ifeq ($(WIN_SHELL),cmd)
+        RM = del /Q
+        MKDIR = mkdir
+    else
+        RM = rm -f
+        MKDIR = mkdir -p
+    endif
 endif
 
 # Build type (default: release)
@@ -124,21 +142,24 @@ clean:
 	@echo "Cleaning build artifacts..."
 	-$(RM) $(PROJECT) $(PROJECT).exe
 	-$(RM) *.o *.obj
-ifeq ($(UNAME_S),Windows)
+ifeq ($(WIN_SHELL),cmd)
 	-@if exist build rmdir /S /Q build
 else
 	-$(RM) -r build
 endif
 	-$(RM) tests/test_trim tests/test_trim.exe
-	-$(RM) tests/tmp_io_test.wav tests/tmp_exists_guard.wav
+	-$(RM) tests/tmp_io_test.wav tests/tmp_exists_guard.wav tests/tmp_odd_pad.wav tests/tmp_fmt18.wav
 	@echo "Clean complete."
 
 # Install to system
 install: $(TARGET)
 	@echo "Installing $(TARGET) to $(INSTALL_DIR)..."
-ifeq ($(UNAME_S),Windows)
+ifeq ($(WIN_SHELL),cmd)
 	@if not exist "$(INSTALL_DIR)" $(MKDIR) "$(INSTALL_DIR)"
 	copy $(TARGET) "$(INSTALL_DIR)"
+else ifeq ($(UNAME_S),Windows)
+	$(MKDIR) "$(INSTALL_DIR)"
+	cp -f $(TARGET) "$(INSTALL_DIR)/$(TARGET)"
 else
 	$(MKDIR) $(INSTALL_DIR)
 	install -m 755 $(TARGET) $(INSTALL_DIR)/$(TARGET)
@@ -149,8 +170,8 @@ endif
 # Uninstall from system
 uninstall:
 	@echo "Uninstalling $(PROJECT)..."
-ifeq ($(UNAME_S),Windows)
-	-$(RM) "$(INSTALL_DIR)\$(TARGET)" 2>/dev/null || true
+ifeq ($(WIN_SHELL),cmd)
+	-$(RM) "$(INSTALL_DIR)\$(TARGET)"
 else
 	-$(RM) $(INSTALL_DIR)/$(TARGET)
 endif

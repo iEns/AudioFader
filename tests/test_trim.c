@@ -193,14 +193,18 @@ static void test_8bit_fade_preserves_silence(void) {
     hdr.bits_per_sample = 8;
     unsigned char buf8[8];
     memset(buf8, 128, sizeof(buf8));
-    apply_fade(&hdr, buf8, sizeof(buf8), 1, FADE_DIRECTION_IN, FADE_CURVE_LINEAR);
+    CHECK(apply_fade(&hdr, buf8, sizeof(buf8), 1, FADE_DIRECTION_IN,
+                     FADE_CURVE_LINEAR) == 0,
+          "8-bit fade-in returns success");
     CHECK(buf8[0] == 128, "8-bit fade-in silence stays 128, got %d", buf8[0]);
     CHECK(buf8[7] == 128, "8-bit fade-in end silence stays 128, got %d", buf8[7]);
 
     /* Loud max (255 = +127) faded in: first sample ~0 gain -> ~128. */
     unsigned char loud[8];
     memset(loud, 255, sizeof(loud));
-    apply_fade(&hdr, loud, sizeof(loud), 1, FADE_DIRECTION_IN, FADE_CURVE_LINEAR);
+    CHECK(apply_fade(&hdr, loud, sizeof(loud), 1, FADE_DIRECTION_IN,
+                     FADE_CURVE_LINEAR) == 0,
+          "8-bit loud fade-in returns success");
     CHECK(loud[0] == 128, "8-bit fade-in attenuates start to 128, got %d", loud[0]);
     CHECK(loud[7] == 255, "8-bit fade-in keeps end at 255, got %d", loud[7]);
 }
@@ -246,6 +250,18 @@ static void test_sample_io_oob(void) {
     CHECK(write_sample(buf, 2, 2, 4, 0x1234) == 0, "write past end");
     CHECK(write_sample(buf, 0, 5, 4, 1) == 0, "write invalid bps");
     CHECK(buf[0] == 0 && buf[1] == 0, "failed write leaves buffer intact");
+
+    /* Huge indices must not wrap the byte-offset calculation into a small
+     * positive offset and pass the bounds check. */
+    {
+        unsigned char big[12] = {0, 0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0};
+        CHECK(read_sample(big, 1431655766, 3, (int)sizeof(big)) == 0,
+              "read offset overflow rejected");
+        CHECK(write_sample(big, 1431655766, 3, (int)sizeof(big), 0x7F) == 0,
+              "write offset overflow rejected");
+        CHECK(big[2] == 1 && big[3] == 2 && big[4] == 3,
+              "overflowing write leaves buffer intact");
+    }
 }
 
 static void test_threshold_and_duration(void) {
@@ -256,6 +272,7 @@ static void test_threshold_and_duration(void) {
     CHECK(duration_to_samples(10000000, 192000) == 1920000000,
           "duration max fits");
     CHECK(duration_to_samples(INT_MAX, 192000) < 0, "duration overflow returns -1");
+    CHECK(duration_to_samples(-1, 8000) < 0, "negative duration rejected");
     CHECK(create_fade_lut(0, 0, 0) == NULL, "fade lut 0 samples NULL");
     CHECK(create_fade_lut(1, 0, 0) == NULL, "fade lut 1 sample NULL");
     {
@@ -297,8 +314,10 @@ static void test_header_rejects_nonpcm(void) {
     CHECK(validate_wav_header(&hdr) != 0, "float format rejected");
     hdr.audio_format = 1;
 
-    hdr.subchunk1_size = 18; /* extended fmt */
-    CHECK(validate_wav_header(&hdr) != 0, "extended fmt rejected");
+    hdr.subchunk1_size = 18; /* PCM fmt with cbSize */
+    CHECK(validate_wav_header(&hdr) == 0, "18-byte PCM fmt accepted");
+    hdr.subchunk1_size = 20; /* unsupported extended fmt */
+    CHECK(validate_wav_header(&hdr) != 0, "unsupported fmt size rejected");
     hdr.subchunk1_size = 16;
 
     hdr.block_align = 99;
@@ -325,6 +344,12 @@ static void test_pad_edge_cases(void) {
         CHECK(create_padded_buffer(in, sizeof(in), &hdr, 10000000, 0,
                                    &out_size) == NULL,
               "pad huge start NULL (overflow guard)");
+        CHECK(create_padded_buffer(in, sizeof(in), &hdr, -1, 0,
+                                   &out_size) == NULL,
+              "negative pad start NULL");
+        CHECK(create_padded_buffer(in, sizeof(in), &hdr, 0, -1,
+                                   &out_size) == NULL,
+              "negative pad end NULL");
     }
 }
 
@@ -444,6 +469,48 @@ static void write_test_wav(const char *path, const unsigned char *audio, int aud
     fclose(f);
 }
 
+/* WAV with an 18-byte fmt chunk (PCM + zero cbSize) and an odd-sized JUNK
+ * chunk before the data chunk. */
+static void write_test_wav_fmt18(const char *path, const unsigned char *audio,
+                                 int audio_size) {
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        return;
+    }
+
+    unsigned char riff[12];
+    memcpy(riff, "RIFF", 4);
+    put32le(riff + 4, 50 + audio_size);
+    memcpy(riff + 8, "WAVE", 4);
+    fwrite(riff, 1, sizeof(riff), f);
+
+    unsigned char fmt[26]; /* 8-byte chunk header + 18-byte PCM payload */
+    memcpy(fmt, "fmt ", 4);
+    put32le(fmt + 4, 18);
+    put16le(fmt + 8, 1);      /* PCM */
+    put16le(fmt + 10, 1);     /* mono */
+    put32le(fmt + 12, 8000);
+    put32le(fmt + 16, 16000);
+    put16le(fmt + 20, 2);     /* block align */
+    put16le(fmt + 22, 16);    /* bits per sample */
+    put16le(fmt + 24, 0);     /* cbSize */
+    fwrite(fmt, 1, sizeof(fmt), f);
+
+    unsigned char junk[12];   /* odd payload (3 bytes) + pad byte */
+    memcpy(junk, "JUNK", 4);
+    put32le(junk + 4, 3);
+    memcpy(junk + 8, "abc", 3);
+    junk[11] = 0;
+    fwrite(junk, 1, sizeof(junk), f);
+
+    unsigned char dh[8];
+    memcpy(dh, "data", 4);
+    put32le(dh + 4, audio_size);
+    fwrite(dh, 1, sizeof(dh), f);
+    fwrite(audio, 1, (size_t)audio_size, f);
+    fclose(f);
+}
+
 static void test_wav_load_data_offset(void) {
     /* Regression test: loader must return audio bytes, not header bytes.
      * Previously fread() ran from file offset 0 for standard WAVs, so the
@@ -475,13 +542,126 @@ static void test_wav_load_data_offset(void) {
     remove(path);
 }
 
+static void test_long_duration_allowed(void) {
+    wav_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.sample_rate = 8000;
+    hdr.num_channels = 1;
+    hdr.bits_per_sample = 8;
+    hdr.subchunk2_size = 80000008; /* 10,000,001 ms, ~80 MB */
+
+    options_t opts;
+    memset(&opts, 0, sizeof(opts));
+    CHECK(validate_options_with_audio(&opts, &hdr) == 0,
+          "valid long WAV not rejected by duration cap");
+}
+
+static void test_invalid_geometry_rejected(void) {
+    wav_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.sample_rate = 8000;
+    hdr.num_channels = 1;
+    hdr.bits_per_sample = 4; /* unsupported PCM depth */
+    hdr.subchunk2_size = 8;
+
+    options_t opts;
+    memset(&opts, 0, sizeof(opts));
+    CHECK(validate_options_with_audio(&opts, &hdr) != 0,
+          "unsupported bit depth rejected without divide-by-zero");
+
+    unsigned char data[8] = {0};
+    audio_fader_context_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    unsigned char *out = NULL;
+    int out_size = 0;
+    CHECK(process_audio(&ctx, &hdr, data, (int)sizeof(data), &out, &out_size) != 0,
+          "process_audio rejects unsupported bit depth");
+    free(out);
+
+    CHECK(apply_fade(&hdr, data, (int)sizeof(data), 1, FADE_DIRECTION_IN,
+                     FADE_CURVE_LINEAR) != 0,
+          "apply_fade rejects unsupported bit depth");
+}
+
+static void test_process_audio_preserves_input(void) {
+    wav_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.sample_rate = 8000;
+    hdr.num_channels = 1;
+    hdr.bits_per_sample = 16;
+    hdr.block_align = 2;
+    hdr.byte_rate = 16000;
+
+    enum { N = 100 };
+    unsigned char buf[N * 2];
+    for (int i = 0; i < N; i++) {
+        put16le(buf + (size_t)i * 2, 8000);
+    }
+    unsigned char original[N * 2];
+    memcpy(original, buf, sizeof(buf));
+    hdr.subchunk2_size = (int32_t)sizeof(buf);
+
+    audio_fader_context_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.options.fade_in = 5; /* 40 samples at 8 kHz */
+    unsigned char *out = NULL;
+    int out_size = 0;
+    CHECK(process_audio(&ctx, &hdr, buf, (int)sizeof(buf), &out, &out_size) == 0,
+          "fade-only processing succeeds");
+    CHECK(memcmp(buf, original, sizeof(buf)) == 0,
+          "process_audio leaves const input unchanged");
+    if (out != NULL && out_size == (int)sizeof(buf)) {
+        int32_t first = read_sample(out, 0, 2, out_size);
+        int32_t last = read_sample(out, N - 1, 2, out_size);
+        CHECK(first < 8000 && last == 8000, "fade applied to private copy");
+    } else {
+        CHECK(0, "fade output size mismatch");
+    }
+    free(out);
+}
+
+static void test_fmt18_pcm_supported(void) {
+    const char *path = "tests/tmp_fmt18.wav";
+    unsigned char audio[16];
+    for (int i = 0; i < 8; i++) {
+        put16le(audio + (size_t)i * 2, (int16_t)(i * 1000 - 4000));
+    }
+    write_test_wav_fmt18(path, audio, sizeof(audio));
+
+    audio_fader_context_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.options.input_filename = path;
+    wav_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    unsigned char *data = NULL;
+    int size = 0;
+    int rc = load_wav_file(&ctx, &hdr, &data, &size);
+    CHECK(rc == 0, "load_wav_file accepts 18-byte PCM fmt, got %d", rc);
+    if (rc == 0) {
+        CHECK(size == (int)sizeof(audio), "fmt18 loaded size %d", size);
+        CHECK(memcmp(data, audio, sizeof(audio)) == 0, "fmt18 audio bytes match");
+        CHECK(hdr.subchunk1_size == 16, "fmt18 header normalized to 16 bytes");
+        free(data);
+    }
+    remove(path);
+}
+
+static void test_help_not_treated_as_value(void) {
+    audio_fader_context_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    char *argv1[] = {"prog", "in.wav", "out.wav", "--padstart", "--help"};
+    CHECK(parse_options(5, argv1, &ctx) == 1,
+          "--help as an option value is rejected, not treated as help");
+}
+
 int main(void) {
     const char *names[] = {
         "sample_io_roundtrip", "negative_peak", "8bit_centering",
         "stereo_alignment", "long_exact", "8bit_fade", "boundaries",
         "sample_io_oob", "threshold_duration", "header_nonpcm",
         "pad_edge", "same_file", "exists_guard", "odd_pad",
-        "fade_after_trim", "wav_offset"
+        "fade_after_trim", "wav_offset", "long_duration", "invalid_geometry",
+        "preserve_input", "fmt18", "help_value"
     };
     void (*tests[])(void) = {
         test_sample_io_roundtrip, test_negative_peak_stops_trim,
@@ -491,7 +671,10 @@ int main(void) {
         test_threshold_and_duration, test_header_rejects_nonpcm,
         test_pad_edge_cases, test_same_file_rejected,
         test_write_output_exists_guard, test_write_output_odd_pad,
-        test_fade_after_trim_validation, test_wav_load_data_offset
+        test_fade_after_trim_validation, test_wav_load_data_offset,
+        test_long_duration_allowed, test_invalid_geometry_rejected,
+        test_process_audio_preserves_input, test_fmt18_pcm_supported,
+        test_help_not_treated_as_value
     };
     size_t n = sizeof(tests) / sizeof(tests[0]);
     g_verbosity = VERBOSITY_QUIET; /* silence progress/log output during tests */

@@ -17,6 +17,7 @@
  *
  * Checks for:
  * - Valid RIFF/WAVE/fmt identifiers
+ * - PCM fmt chunk size of 16 or 18 bytes
  * - Supported bit depths (8, 16, 24, 32)
  * - Supported channel counts (1 or 2)
  * - Valid sample rate range (8000-192000 Hz)

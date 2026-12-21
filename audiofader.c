@@ -61,6 +61,20 @@ Version history:
                         - Correct progress completion timing
                         - Remove unused GCC-specific int24 helper
                         - Fix Makefile compiler default and Windows detection
+1.0.4       2026-12-21  Fixes from code review:
+                        - Propagate fade failures instead of exiting 0 with
+                          unfaded output
+                        - Remove arbitrary output duration cap; accept long
+                          valid WAV files up to MAX_AUDIO_SIZE
+                        - Never modify the const input buffer in process_audio
+                        - Accept 18-byte PCM fmt chunks and normalize to 16
+                        - Reject negative padding and malformed bit depths
+                        - Prevent sample read/write bounds integer overflow
+                        - Fix --help precedence, negative numeric args and
+                          dry-run output size/existence reporting
+                        - Do not remove pre-existing output files on failure
+                        - Fix Makefile Windows shell detection and macOS x64
+                          release runner
 */
 
 #include "common.h"
@@ -139,7 +153,23 @@ int main(int argc, char *argv[]) {
     /* FIX #6: Implement --dry-run - skip file write */
     if (ctx.options.dry_run) {
         progress_done();
-        LOG_INFO("\n[DRY-RUN] Would write %d bytes to '%s'\n", output_size, ctx.options.output_filename);
+        /* Mirror the real output-file guard so a dry run predicts whether
+         * the actual run would refuse to overwrite an existing file. */
+        if (!ctx.options.force_overwrite) {
+            FILE *existing = fopen(ctx.options.output_filename, "rb");
+            if (existing != NULL) {
+                fclose(existing);
+                LOG_ERROR("Error: Output file '%s' already exists\n",
+                          ctx.options.output_filename);
+                LOG_ERROR("       Use --force to overwrite existing files\n");
+                return cleanup_and_exit(input_data, output_data, &ctx, 0, 1);
+            }
+        }
+        long long total_size = (long long)sizeof(wav_header_t) +
+                               (long long)output_size +
+                               (long long)(output_size & 1);
+        LOG_INFO("\n[DRY-RUN] Would write %lld bytes to '%s'\n",
+                 total_size, ctx.options.output_filename);
         LOG_INFO("[DRY-RUN] No output file was created.\n");
         return cleanup_and_exit(input_data, output_data, &ctx, start_time, 0);
     }

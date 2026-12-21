@@ -33,13 +33,14 @@
  * Version Information
  * ============================================================================ */
 
-#define AUDIOFADER_VERSION "1.0.3"
+#define AUDIOFADER_VERSION "1.0.4"
 #define AUDIOFADER_COPYRIGHT "Copyright 2021-2026 iEns Labs"
 
 /* ============================================================================
  * Constants
  * ============================================================================ */
 
+/* Maximum duration in milliseconds accepted for individual fade/pad options */
 #define MAX_DURATION_MS 10000000
 #define MAX_TRIM_PERCENT 100.0
 #define MIN_ARGC 3

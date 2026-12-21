@@ -15,18 +15,19 @@
 
 int32_t read_sample(const unsigned char *buffer, int index,
                     int bytes_per_sample, int buffer_size) {
-    /* FIX #5: Add buffer bounds checking */
-    if (buffer == NULL || index < 0) {
+    if (buffer == NULL || index < 0 || bytes_per_sample < 1 ||
+        bytes_per_sample > 4) {
         return 0;
     }
 
-    /* Calculate byte offset and check bounds */
-    int byte_offset = index * bytes_per_sample;
-    if (byte_offset < 0 || byte_offset + bytes_per_sample > buffer_size) {
+    /* 64-bit offset so index * bytes_per_sample cannot overflow before
+     * the bounds check. */
+    int64_t byte_offset = (int64_t)index * bytes_per_sample;
+    if (byte_offset + bytes_per_sample > (int64_t)buffer_size) {
         return 0;  /* Out of bounds */
     }
 
-    const unsigned char *ptr = buffer + byte_offset;
+    const unsigned char *ptr = buffer + (size_t)byte_offset;
     int32_t sample = 0;
 
     switch (bytes_per_sample) {
@@ -69,18 +70,19 @@ int32_t read_sample(const unsigned char *buffer, int index,
 
 int write_sample(unsigned char *buffer, int index, int bytes_per_sample,
                  int buffer_size, int32_t value) {
-    /* FIX #5: Add buffer bounds checking */
-    if (buffer == NULL || index < 0) {
+    if (buffer == NULL || index < 0 || bytes_per_sample < 1 ||
+        bytes_per_sample > 4) {
         return 0;
     }
 
-    /* Calculate byte offset and check bounds */
-    int byte_offset = index * bytes_per_sample;
-    if (byte_offset < 0 || byte_offset + bytes_per_sample > buffer_size) {
+    /* 64-bit offset so index * bytes_per_sample cannot overflow before
+     * the bounds check. */
+    int64_t byte_offset = (int64_t)index * bytes_per_sample;
+    if (byte_offset + bytes_per_sample > (int64_t)buffer_size) {
         return 0;  /* Out of bounds */
     }
 
-    unsigned char *ptr = buffer + byte_offset;
+    unsigned char *ptr = buffer + (size_t)byte_offset;
 
     switch (bytes_per_sample) {
         case 1:
@@ -127,6 +129,12 @@ int32_t calculate_threshold(int bytes_per_sample, double threshold_percent) {
 }
 
 int duration_to_samples(int duration_ms, int sample_rate) {
+    if (duration_ms < 0 || sample_rate <= 0) {
+        LOG_ERROR("Error: Invalid duration (%d ms) or sample rate (%d Hz)\n",
+                  duration_ms, sample_rate);
+        return -1;
+    }
+
     /* Use 64-bit arithmetic to detect overflow */
     int64_t samples = ((int64_t)duration_ms * sample_rate) / 1000;
 
@@ -299,20 +307,24 @@ double *create_fade_lut(int fade_samples, int curve_type, int direction) {
     return lut;
 }
 
-void apply_fade(const wav_header_t *header, unsigned char *buffer,
-                int buffer_size, int fade_duration, int direction,
-                int curve_type) {
+int apply_fade(const wav_header_t *header, unsigned char *buffer,
+               int buffer_size, int fade_duration, int direction,
+               int curve_type) {
+    if (header == NULL || buffer == NULL) {
+        LOG_ERROR("Error: Invalid parameters for fade\n");
+        return 1;
+    }
+
     int fade_samples = duration_to_samples(fade_duration, header->sample_rate);
     if (fade_samples < 0) {
-        /* Overflow detected in duration_to_samples */
-        LOG_WARN("Fade duration calculation failed, skipping fade\n");
-        return;
+        LOG_ERROR("Error: Fade duration calculation failed\n");
+        return 1;
     }
 
     int bytes_per_sample = header->bits_per_sample / 8;
     if (bytes_per_sample <= 0 || header->num_channels <= 0 || buffer_size <= 0) {
-        LOG_WARN("Invalid audio geometry, skipping fade\n");
-        return;
+        LOG_ERROR("Error: Invalid audio geometry for fade\n");
+        return 1;
     }
     int total_samples = buffer_size / bytes_per_sample;
 
@@ -329,14 +341,17 @@ void apply_fade(const wav_header_t *header, unsigned char *buffer,
         fade_samples_with_channels = (int)fade_wc_64;
     }
 
+    /* 0 or 1 frame: nothing to fade. This also keeps create_fade_lut's
+     * (fade_samples - 1) denominator safe. */
+    if (fade_samples <= 1) {
+        return 0;
+    }
+
     /* Pre-calculate fade curve lookup table - major performance optimization */
     double *fade_lut = create_fade_lut(fade_samples, curve_type, direction);
     if (fade_lut == NULL) {
-        /* FIX #3: Handle edge case gracefully - no fade needed or allocation failed */
-        if (fade_samples > 1) {
-            LOG_ERROR("Error: Cannot allocate fade lookup table, skipping fade\n");
-        }
-        return;
+        LOG_ERROR("Error: Cannot allocate fade lookup table\n");
+        return 1;
     }
 
     int fade_start, fade_end;
@@ -367,14 +382,25 @@ void apply_fade(const wav_header_t *header, unsigned char *buffer,
         if (bytes_per_sample == 1) {
             original_sample -= 128;
             int32_t faded_sample = (int32_t)(original_sample * fade_factor);
-            write_sample(buffer, i, bytes_per_sample, buffer_size, faded_sample + 128);
+            if (!write_sample(buffer, i, bytes_per_sample, buffer_size,
+                              faded_sample + 128)) {
+                free(fade_lut);
+                LOG_ERROR("Error: Failed to write faded sample\n");
+                return 1;
+            }
         } else {
             int32_t faded_sample = (int32_t)(original_sample * fade_factor);
-            write_sample(buffer, i, bytes_per_sample, buffer_size, faded_sample);
+            if (!write_sample(buffer, i, bytes_per_sample, buffer_size,
+                              faded_sample)) {
+                free(fade_lut);
+                LOG_ERROR("Error: Failed to write faded sample\n");
+                return 1;
+            }
         }
     }
 
     free(fade_lut);
+    return 0;
 }
 
 /* ============================================================================
@@ -384,8 +410,22 @@ void apply_fade(const wav_header_t *header, unsigned char *buffer,
 unsigned char *create_padded_buffer(const unsigned char *input, int input_size,
                                     const wav_header_t *header, int pad_start_ms,
                                     int pad_end_ms, int *output_size) {
-    if (header->num_channels <= 0 || header->bits_per_sample <= 0 ||
-        header->sample_rate <= 0 || output_size == NULL) {
+    if (header == NULL || output_size == NULL) {
+        LOG_ERROR("Error: Invalid arguments for padding\n");
+        return NULL;
+    }
+    if (input == NULL || input_size <= 0) {
+        LOG_ERROR("Error: Cannot pad zero-length audio data\n");
+        return NULL;
+    }
+    if (pad_start_ms < 0 || pad_end_ms < 0) {
+        LOG_ERROR("Error: Padding duration cannot be negative\n");
+        return NULL;
+    }
+    if (header->num_channels <= 0 ||
+        (header->bits_per_sample != 8 && header->bits_per_sample != 16 &&
+         header->bits_per_sample != 24 && header->bits_per_sample != 32) ||
+        header->sample_rate <= 0) {
         LOG_ERROR("Error: Invalid audio geometry for padding\n");
         return NULL;
     }
@@ -438,12 +478,6 @@ unsigned char *create_padded_buffer(const unsigned char *input, int input_size,
         return NULL;
     }
 
-    /* Validate input_size > 0 before memcpy */
-    if (input_size <= 0) {
-        LOG_ERROR("Error: Cannot pad zero-length audio data\n");
-        return NULL;
-    }
-
     /* *output_size > 0 here (input_size > 0, pads >= 0), cast is safe */
     unsigned char *padded_buffer = (unsigned char *)calloc(1, (size_t)*output_size);
     if (padded_buffer == NULL) {
@@ -468,9 +502,16 @@ unsigned char *create_padded_buffer(const unsigned char *input, int input_size,
  * ============================================================================ */
 
 int validate_options_with_audio(const options_t *options, const wav_header_t *header) {
+    if (options == NULL || header == NULL) {
+        LOG_ERROR("Error: Invalid arguments for validation\n");
+        return 1;
+    }
+
     int sample_rate = header->sample_rate;
-    if (sample_rate <= 0 || header->bits_per_sample <= 0 ||
-        header->num_channels <= 0 || header->subchunk2_size <= 0) {
+    if (sample_rate <= 0 || header->num_channels <= 0 ||
+        header->subchunk2_size <= 0 ||
+        (header->bits_per_sample != 8 && header->bits_per_sample != 16 &&
+         header->bits_per_sample != 24 && header->bits_per_sample != 32)) {
         LOG_ERROR("Error: Invalid audio geometry for validation\n");
         return 1;
     }
@@ -508,24 +549,41 @@ int validate_options_with_audio(const options_t *options, const wav_header_t *he
         LOG_WARN("Total padding (%d ms) is very large\n", total_pad_ms);
     }
 
-    int final_duration = duration_ms + total_pad_ms;
-    if (final_duration > MAX_DURATION_MS) {
-        LOG_ERROR("Error: Output duration (%d ms) would exceed maximum (%d ms)\n",
-                  final_duration, MAX_DURATION_MS);
-        return 1;
-    }
-
     return 0;
 }
 
 int process_audio(audio_fader_context_t *ctx, const wav_header_t *header,
                   const unsigned char *input_data, int input_size,
                   unsigned char **output_data, int *output_size) {
-    unsigned char *current_buffer = NULL;
     unsigned char *working_buffer = NULL;
+    const unsigned char *current_buffer = input_data;
     int current_size = input_size;
-    int bytes_per_sample = header->bits_per_sample / 8;
-    int total_samples = input_size / bytes_per_sample;
+    int bytes_per_sample;
+    int total_samples;
+
+    if (ctx == NULL || header == NULL || input_data == NULL ||
+        output_data == NULL || output_size == NULL || input_size <= 0) {
+        LOG_ERROR("Error: Invalid audio data for processing\n");
+        return 1;
+    }
+    *output_data = NULL;
+    *output_size = 0;
+
+    if ((header->num_channels != 1 && header->num_channels != 2) ||
+        header->sample_rate <= 0 ||
+        (header->bits_per_sample != 8 && header->bits_per_sample != 16 &&
+         header->bits_per_sample != 24 && header->bits_per_sample != 32)) {
+        LOG_ERROR("Error: Invalid audio geometry for processing\n");
+        return 1;
+    }
+
+    bytes_per_sample = header->bits_per_sample / 8;
+    total_samples = input_size / bytes_per_sample;
+    if (total_samples <= 0 ||
+        input_size % (bytes_per_sample * header->num_channels) != 0) {
+        LOG_ERROR("Error: Audio data is not aligned to frame boundaries\n");
+        return 1;
+    }
 
     /* Phase 1: Trim (only allocate if actually trimming) */
     int first_sample = 0, last_sample = 0;
@@ -580,20 +638,13 @@ int process_audio(audio_fader_context_t *ctx, const wav_header_t *header,
             memcpy(working_buffer, input_data + first_offset, (size_t)trimmed_size);
             current_buffer = working_buffer;
             current_size = trimmed_size;
-        } else {
-            /* No actual trimming needed, use input buffer directly */
-            current_buffer = (unsigned char *)input_data;
-            current_size = input_size;
         }
-    } else {
-        /* No trimming at all, use input buffer directly */
-        current_buffer = (unsigned char *)input_data;
-        current_size = input_size;
     }
 
-    /* Fades must fit within the (possibly trimmed) audio. The earlier
-     * option validation only knows the original file duration. */
-    if (ctx->options.fade_in > 0 || ctx->options.fade_out > 0) {
+    /* Phase 2: Fade. Fades must fit within the (possibly trimmed) audio;
+     * the earlier option validation only knows the original file duration. */
+    int needs_fade = (ctx->options.fade_in > 0 || ctx->options.fade_out > 0);
+    if (needs_fade) {
         int64_t frames = (int64_t)current_size / bytes_per_sample /
                          header->num_channels;
         int64_t duration_ms = frames * 1000 / header->sample_rate;
@@ -607,17 +658,39 @@ int process_audio(audio_fader_context_t *ctx, const wav_header_t *header,
             }
             return 1;
         }
-    }
 
-    /* Phase 2: Fade (done in-place, no new allocation) */
-    if (ctx->options.fade_in > 0) {
-        apply_fade(header, current_buffer, current_size, ctx->options.fade_in,
-                   FADE_DIRECTION_IN, ctx->options.fade_curve);
-    }
+        /* Fades modify the buffer in place. Never write into the caller's
+         * const input: allocate a private copy when trim did not already
+         * provide one. */
+        if (working_buffer == NULL) {
+            unsigned char *copy = (unsigned char *)malloc((size_t)current_size);
+            if (copy == NULL) {
+                LOG_ERROR("Error: Cannot allocate %d bytes for fade buffer (out of memory?)\n",
+                          current_size);
+                return 1;
+            }
+            memcpy(copy, current_buffer, (size_t)current_size);
+            working_buffer = copy;
+            current_buffer = working_buffer;
+        }
 
-    if (ctx->options.fade_out > 0) {
-        apply_fade(header, current_buffer, current_size, ctx->options.fade_out,
-                   FADE_DIRECTION_OUT, ctx->options.fade_curve);
+        if (ctx->options.fade_in > 0) {
+            if (apply_fade(header, working_buffer, current_size,
+                           ctx->options.fade_in, FADE_DIRECTION_IN,
+                           ctx->options.fade_curve) != 0) {
+                free(working_buffer);
+                return 1;
+            }
+        }
+
+        if (ctx->options.fade_out > 0) {
+            if (apply_fade(header, working_buffer, current_size,
+                           ctx->options.fade_out, FADE_DIRECTION_OUT,
+                           ctx->options.fade_curve) != 0) {
+                free(working_buffer);
+                return 1;
+            }
+        }
     }
 
     /* Phase 3: Pad (only allocate if actually padding) */
@@ -629,23 +702,18 @@ int process_audio(audio_fader_context_t *ctx, const wav_header_t *header,
                                                             ctx->options.pad_start, ctx->options.pad_end,
                                                             &padded_size);
         if (padded_buffer == NULL) {
-            if (working_buffer != NULL) {
-                free(working_buffer);
-            }
+            free(working_buffer);
             return 1;
         }
 
-        /* Free the working buffer if we allocated one */
-        if (working_buffer != NULL) {
-            free(working_buffer);
-        }
+        free(working_buffer);
 
         *output_data = padded_buffer;
         *output_size = padded_size;
     } else {
         /* No padding needed */
         if (working_buffer != NULL) {
-            /* We allocated a trimmed buffer, use it */
+            /* We allocated a trimmed/faded buffer, use it */
             *output_data = working_buffer;
             *output_size = current_size;
         } else {

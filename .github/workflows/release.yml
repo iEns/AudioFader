@@ -21,12 +21,12 @@ jobs:
             compiler: gcc
             ext: ''
             static: '-static'
-          - os: macos-15
+          - os: macos-15-intel
             target: macos-x64
             compiler: clang
             ext: ''
             static: ''
-          - os: macos-latest
+          - os: macos-15
             target: macos-arm64
             compiler: clang
             ext: ''

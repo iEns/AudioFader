@@ -25,8 +25,9 @@
 #include <unistd.h>
 #endif
 
-/* WAV header must be exactly 44 bytes (16-byte PCM fmt chunk).
- * Extended-fmt files are rejected in validate_wav_header. */
+/* WAV output header is always the canonical 44-byte form (16-byte PCM fmt
+ * chunk). PCM files whose fmt chunk is 18 bytes (cbSize field present) are
+ * accepted on input and normalized to 16 bytes when loaded. */
 typedef char wav_header_size_check[(sizeof(wav_header_t) == 44) ? 1 : -1];
 
 /* ============================================================================
@@ -49,10 +50,11 @@ int validate_wav_header(const wav_header_t *header) {
         return 1;
     }
 
-    /* Only uncompressed PCM is supported. Extended-fmt / float /
-     * ADPCM files would otherwise be misparsed as PCM garbage. */
-    if (header->subchunk1_size != 16) {
-        LOG_ERROR("Error: Unsupported WAV fmt chunk size (%d, expected 16 for PCM)\n",
+    /* Only uncompressed PCM is supported. PCM fmt chunks of 16 bytes and
+     * 18 bytes (with a cbSize field) are accepted; larger extended-fmt,
+     * float and ADPCM files would otherwise be misparsed as PCM garbage. */
+    if (header->subchunk1_size != 16 && header->subchunk1_size != 18) {
+        LOG_ERROR("Error: Unsupported WAV fmt chunk size (%d, expected 16 or 18 for PCM)\n",
                   header->subchunk1_size);
         LOG_ERROR("       Only uncompressed PCM WAV files are supported\n");
         return 1;
@@ -110,30 +112,23 @@ int validate_wav_header(const wav_header_t *header) {
 
 int skip_to_data_chunk(FILE *file, const wav_header_t *header,
                        long file_size, int32_t *data_chunk_size) {
-    *data_chunk_size = header->subchunk2_size;
-
-    /* If subchunk2 is already data, seek to start of audio data */
-    if (strncmp(header->subchunk2_id, WAV_DATA_ID, 4) == 0) {
-        if (fseek(file, (long)sizeof(wav_header_t), SEEK_SET) != 0) {
-            LOG_ERROR("Error: Failed to seek to audio data (corrupted file?)\n");
-            return 1;
-        }
-        return 0;
+    if (file == NULL || header == NULL || data_chunk_size == NULL) {
+        LOG_ERROR("Error: Invalid arguments while reading WAV file\n");
+        return 1;
     }
 
-    /* Skip non-data chunks until we find the data chunk */
-    int pointer_to_next_subchunk;
-    {
-        /* WAV chunks are word-aligned: odd-sized payloads have 1 pad byte. */
-        int first_payload = (int)header->subchunk2_size;
-        int first_pad = (first_payload >= 0) ? (first_payload & 1) : 0;
-        int first_chunk_total;
-        if (!safe_add_int(first_payload, first_pad, &first_chunk_total) ||
-            !safe_add_int(first_chunk_total, (int)sizeof(wav_header_t),
-                          &pointer_to_next_subchunk)) {
-            LOG_ERROR("Error: WAV file has invalid chunk sizes (integer overflow detected)\n");
-            return 1;
-        }
+    /* Locate the first chunk after the fmt chunk. Deriving the offset from
+     * the fmt payload size (16 or 18 bytes) keeps 18-byte PCM fmt chunks and
+     * odd-sized chunk padding aligned. */
+    int fmt_total = (int)header->subchunk1_size;
+    int fmt_pad = fmt_total & 1;
+    int chunk_offset;
+    if (fmt_total < 0 ||
+        !safe_add_int(fmt_total, fmt_pad, &fmt_total) ||
+        !safe_add_int(fmt_total, (int)sizeof(sub_chunk_header_t), &fmt_total) ||
+        !safe_add_int(fmt_total, 12, &chunk_offset)) {
+        LOG_ERROR("Error: WAV file has invalid chunk sizes (integer overflow detected)\n");
+        return 1;
     }
 
     sub_chunk_header_t subchunk_header;
@@ -142,7 +137,7 @@ int skip_to_data_chunk(FILE *file, const wav_header_t *header,
     while (chunk_count < MAX_WAV_CHUNKS) {
         chunk_count++;
 
-        if (fseek(file, pointer_to_next_subchunk, SEEK_SET) != 0) {
+        if (fseek(file, chunk_offset, SEEK_SET) != 0) {
             LOG_ERROR("Error: Failed to seek in WAV file (corrupted file?)\n");
             return 1;
         }
@@ -154,8 +149,10 @@ int skip_to_data_chunk(FILE *file, const wav_header_t *header,
 
         *data_chunk_size = subchunk_header.subchunk_size;
 
-        /* Validate chunk size before using it */
-        if (*data_chunk_size < 0 || *data_chunk_size > file_size) {
+        /* The chunk payload must fit in the remaining file. */
+        if (*data_chunk_size < 0 ||
+            (int64_t)*data_chunk_size >
+                (int64_t)file_size - ((int64_t)chunk_offset + 8)) {
             LOG_ERROR("Error: Invalid chunk size in WAV file (%d bytes, file size: %ld bytes)\n",
                       *data_chunk_size, file_size);
             return 1;
@@ -171,12 +168,12 @@ int skip_to_data_chunk(FILE *file, const wav_header_t *header,
         int pad = (payload_padded & 1);
         if (!safe_add_int(payload_padded, pad, &payload_padded) ||
             !safe_add_int(payload_padded, (int)sizeof(sub_chunk_header_t), &next_offset) ||
-            !safe_add_int(pointer_to_next_subchunk, next_offset, &pointer_to_next_subchunk)) {
+            !safe_add_int(chunk_offset, next_offset, &chunk_offset)) {
             LOG_ERROR("Error: WAV file has invalid chunk sizes (integer overflow detected)\n");
             return 1;
         }
 
-        if (pointer_to_next_subchunk >= file_size || pointer_to_next_subchunk < 0) {
+        if (chunk_offset >= file_size || chunk_offset < 0) {
             LOG_ERROR("Error: WAV file is corrupted (no data chunk found before end of file)\n");
             return 1;
         }
@@ -279,9 +276,12 @@ int load_wav_file(audio_fader_context_t *ctx, wav_header_t *header,
     }
 
     /* Use the located data chunk (not the stale header fields), so files
-     * with extra chunks (LIST/fact/bext) validate against real audio. */
+     * with extra chunks (LIST/fact/bext) validate against real audio.
+     * Normalize an accepted 18-byte PCM fmt chunk to the canonical 16-byte
+     * layout written by write_output(). */
     header->subchunk2_size = data_chunk_size;
     memcpy(header->subchunk2_id, WAV_DATA_ID, 4);
+    header->subchunk1_size = 16;
 
     /* FIX #2: Add data alignment validation */
     int frame_size = (header->bits_per_sample / 8) * header->num_channels;
@@ -325,9 +325,17 @@ cleanup:
  * File Writing
  * ============================================================================ */
 
+static void remove_output_if_created(const audio_fader_context_t *ctx,
+                                     int created_here) {
+    if (created_here) {
+        remove(ctx->options.output_filename);
+    }
+}
+
 int write_output(audio_fader_context_t *ctx, wav_header_t *header,
                  const unsigned char *data, int data_size) {
     FILE *output_file = NULL;
+    int created_here = 0;
 
     if (data == NULL || data_size <= 0) {
         LOG_ERROR("Error: Nothing to write (%d bytes)\n", data_size);
@@ -363,6 +371,7 @@ int write_output(audio_fader_context_t *ctx, wav_header_t *header,
             remove(ctx->options.output_filename);
             return 1;
         }
+        created_here = 1;
 #else
         /* Windows fallback: check-then-create (small race window). */
         FILE *test_file = fopen(ctx->options.output_filename, "rb");
@@ -379,6 +388,7 @@ int write_output(audio_fader_context_t *ctx, wav_header_t *header,
                       ctx->options.output_filename, strerror(errno));
             return 1;
         }
+        created_here = 1;
 #endif
     } else {
         output_file = fopen(ctx->options.output_filename, "wb");
@@ -400,7 +410,7 @@ int write_output(audio_fader_context_t *ctx, wav_header_t *header,
     if (fwrite(header, sizeof(wav_header_t), 1, output_file) != 1) {
         LOG_ERROR("Error: Failed to write WAV header to '%s'\n", ctx->options.output_filename);
         fclose(output_file);
-        remove(ctx->options.output_filename);
+        remove_output_if_created(ctx, created_here);
         return 1;
     }
 
@@ -409,7 +419,7 @@ int write_output(audio_fader_context_t *ctx, wav_header_t *header,
         LOG_ERROR("Error: Failed to write audio data to '%s' (%d bytes)\n",
                   ctx->options.output_filename, data_size);
         fclose(output_file);
-        remove(ctx->options.output_filename);
+        remove_output_if_created(ctx, created_here);
         return 1;
     }
 
@@ -420,7 +430,7 @@ int write_output(audio_fader_context_t *ctx, wav_header_t *header,
             LOG_ERROR("Error: Failed to write WAV padding byte to '%s'\n",
                       ctx->options.output_filename);
             fclose(output_file);
-            remove(ctx->options.output_filename);
+            remove_output_if_created(ctx, created_here);
             return 1;
         }
     }
@@ -428,7 +438,7 @@ int write_output(audio_fader_context_t *ctx, wav_header_t *header,
     if (fclose(output_file) != 0) {
         LOG_ERROR("Error: Failed to finalize output file '%s': %s\n",
                   ctx->options.output_filename, strerror(errno));
-        remove(ctx->options.output_filename);
+        remove_output_if_created(ctx, created_here);
         return 1;
     }
     return 0;

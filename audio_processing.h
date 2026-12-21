@@ -134,10 +134,12 @@ double *create_fade_lut(int fade_samples, int curve_type, int direction);
  * @param fade_duration Duration in milliseconds
  * @param direction FADE_DIRECTION_IN or FADE_DIRECTION_OUT
  * @param curve_type Fade curve type (0=linear, 1=Bezier, 2=logarithmic)
+ * @return 0 on success, 1 on error (allocation failure, invalid geometry,
+ *         or failure to compute the fade length)
  */
-void apply_fade(const wav_header_t *header, unsigned char *buffer,
-                int buffer_size, int fade_duration, int direction,
-                int curve_type);
+int apply_fade(const wav_header_t *header, unsigned char *buffer,
+               int buffer_size, int fade_duration, int direction,
+               int curve_type);
 
 /**
  * Create a padded audio buffer.

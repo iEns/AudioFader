@@ -5,6 +5,8 @@ AudioFader will trim silence from the ends of a WAV file, fade in/out and pad th
 Fades can be done linearly, logarithmically or with a Bezier curve.
 
 Works with 8, 16, 24 and 32 bit uncompressed stereo and mono WAV files.
+PCM `fmt` chunks of 16 or 18 bytes are accepted (output uses the canonical
+16-byte form).
 
 ### Platform Support
 
@@ -64,7 +66,7 @@ gcc -std=c99 -Wall -O2 -o audiofader.exe audiofader.c wav_io.c audio_processing.
 ### Usage
 
 ```
-AudioFader v1.0.3 Copyright 2021-2026 iEns Labs
+AudioFader v1.0.4 Copyright 2021-2026 iEns Labs
 
 Trim, fade and pad WAV audio files.
 
@@ -95,6 +97,7 @@ AUDIO PROCESSING OPTIONS:
 
 Operations are always done in this order: Trim -> Fade -> Pad
 WAV files must be uncompressed 8, 16, 24 or 32 bit, stereo or mono
+PCM fmt chunk sizes supported: 16 or 18 bytes
 Sample rates supported: 8000-192000 Hz
 ```
 

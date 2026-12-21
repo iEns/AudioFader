@@ -5,6 +5,35 @@ All notable changes to AudioFader will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.4] - 2026-12-21
+
+### Fixed
+- Report fade failures (for example a lookup-table allocation failure) as
+  fatal instead of writing output without the requested fade and exiting 0.
+- Removed the undocumented ~2.78-hour output duration cap; long valid WAV
+  files are accepted up to the existing `MAX_AUDIO_SIZE` limit.
+- `process_audio()` no longer modifies its `const` input buffer; fades are
+  applied to a private copy.
+- Accept uncompressed PCM WAV files with an 18-byte `fmt` chunk (with the
+  `cbSize` field) in addition to the standard 16-byte chunk. Output is normalized to a
+  16-byte `fmt` chunk.
+- Reject negative padding durations and malformed bit depths instead of
+  risking a heap underwrite or division by zero in the public API.
+- Prevent integer overflow in the sample read/write bounds checks.
+- `--help` is no longer detected inside option values, so a missing value such
+  as `--padstart --help` reports an argument error.
+- Negative numeric option values now produce an out-of-range error instead of
+  "requires a numeric argument".
+- `--dry-run` reports the full output file size and mirrors the existing-output
+  check; failed writes no longer delete a pre-existing output file.
+- Makefile Windows recipes use commands matching the detected shell, and
+  `make clean` removes the odd-padding test fixture.
+- Release workflow builds the `macos-x64` artifact on an Intel runner
+  (`macos-15-intel`).
+
+### Changed
+- The `apply_fade()` API now returns a status code.
+
 ## [1.0.3] - 2026-12-21
 
 ### Fixed
