@@ -33,7 +33,7 @@
  * Version Information
  * ============================================================================ */
 
-#define AUDIOFADER_VERSION "1.0.2"
+#define AUDIOFADER_VERSION "1.0.3"
 #define AUDIOFADER_COPYRIGHT "Copyright 2021-2026 iEns Labs"
 
 /* ============================================================================
@@ -137,11 +137,6 @@ typedef struct {
     verbosity_level_t verbosity;  /* Output verbosity level */
 } options_t;
 
-/* 24-bit integer type (GCC-specific bitfield extension) */
-struct int24 {
-    signed int24 : 24;
-} __attribute__((packed));
-
 /* Progress tracker for large file processing */
 typedef struct {
     clock_t start_time;
@@ -152,7 +147,6 @@ typedef struct {
 /* Application context */
 typedef struct {
     options_t options;
-    struct int24 sample24_buffer;
 } audio_fader_context_t;
 
 /* ============================================================================

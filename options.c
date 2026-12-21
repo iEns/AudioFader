@@ -10,6 +10,8 @@
 #include "options.h"
 #include "wav_io.h"
 
+#include <math.h>
+
 /* ============================================================================
  * Argument Validation
  * ============================================================================ */
@@ -40,8 +42,8 @@ int validate_double_arg(const char *arg, double *out_value, double min,
     errno = 0;
     double value = strtod(arg, &endptr);
 
-    if (errno != 0 || *endptr != '\0' || endptr == arg) {
-        LOG_ERROR("Error: Invalid %s argument '%s' (must be a number)\n", name, arg);
+    if (errno != 0 || *endptr != '\0' || endptr == arg || !isfinite(value)) {
+        LOG_ERROR("Error: Invalid %s argument '%s' (must be a finite number)\n", name, arg);
         return 1;
     }
 
@@ -59,6 +61,9 @@ int validate_double_arg(const char *arg, double *out_value, double min,
  * ============================================================================ */
 
 void print_title(void) {
+    if (g_verbosity < VERBOSITY_NORMAL) {
+        return;
+    }
     printf("\nAudioFader v%s %s\n\n", AUDIOFADER_VERSION, AUDIOFADER_COPYRIGHT);
 }
 
@@ -118,6 +123,9 @@ void print_help(const char *program_name) {
 }
 
 void print_options_used(const audio_fader_context_t *ctx) {
+    if (g_verbosity < VERBOSITY_NORMAL) {
+        return;
+    }
     printf("Options in use:\n");
     printf("\tInput file: \t\t%s\n", ctx->options.input_filename);
     printf("\tOutput file: \t\t%s\n", ctx->options.output_filename);
@@ -151,6 +159,9 @@ void print_options_used(const audio_fader_context_t *ctx) {
 }
 
 void print_header_stats(const wav_header_t *header) {
+    if (g_verbosity < VERBOSITY_NORMAL) {
+        return;
+    }
     printf("Input File Information:\n");
     printf("\tChannels: \t\t%d\n", header->num_channels);
     printf("\tBits Per Sample: \t%d\n", header->bits_per_sample);
@@ -214,6 +225,7 @@ int parse_options(int argc, char *argv[], audio_fader_context_t *ctx) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0) {
             const char *program_name = get_program_name(argv[0]);
+            print_title();
             print_help(program_name);
             return 2;  /* Help shown - not an error */
         }
@@ -222,6 +234,7 @@ int parse_options(int argc, char *argv[], audio_fader_context_t *ctx) {
     /* Check minimum argument count */
     if (argc < MIN_ARGC) {
         const char *program_name = get_program_name(argv[0]);
+        print_title();
         print_help(program_name);
         return 1;
     }

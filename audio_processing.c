@@ -14,10 +14,7 @@
  * ============================================================================ */
 
 int32_t read_sample(const unsigned char *buffer, int index,
-                    int bytes_per_sample, int buffer_size,
-                    struct int24 *buf24) {
-    /* buf24 is reserved for API compatibility (must accept NULL). */
-    (void)buf24;
+                    int bytes_per_sample, int buffer_size) {
     /* FIX #5: Add buffer bounds checking */
     if (buffer == NULL || index < 0) {
         return 0;
@@ -71,9 +68,7 @@ int32_t read_sample(const unsigned char *buffer, int index,
 }
 
 int write_sample(unsigned char *buffer, int index, int bytes_per_sample,
-                 int buffer_size, int32_t value, struct int24 *buf24) {
-    /* buf24 is reserved for API compatibility (must accept NULL). */
-    (void)buf24;
+                 int buffer_size, int32_t value) {
     /* FIX #5: Add buffer bounds checking */
     if (buffer == NULL || index < 0) {
         return 0;
@@ -184,48 +179,47 @@ static int align_frame_end_exclusive(int index, int num_channels, int total_samp
 int find_first_above_threshold(const unsigned char *buffer, int buffer_size,
                                int total_samples, int bytes_per_sample,
                                int32_t threshold, int sample_rate,
-                               int num_channels, struct int24 *buf24) {
+                               int num_channels) {
     /* Exactness over speed (per review decision): always a linear scan so
      * single-sample peaks are never missed. A 2 GiB 8-bit file is ~2B
      * iterations worst-case — acceptable for a CLI batch tool. */
     (void)sample_rate;
     if (buffer == NULL || total_samples <= 0 || num_channels <= 0) {
-        return 0;
+        return -1;
     }
     for (int i = 0; i < total_samples; i++) {
-        int32_t sample = read_sample(buffer, i, bytes_per_sample, buffer_size, buf24);
+        int32_t sample = read_sample(buffer, i, bytes_per_sample, buffer_size);
         if (sample_magnitude(sample, bytes_per_sample) > threshold) {
             /* Align to channel boundary */
             return align_frame_start(i, num_channels);
         }
     }
-    return 0;
+    return -1;
 }
 
 int find_last_above_threshold(const unsigned char *buffer, int buffer_size,
                               int total_samples, int bytes_per_sample,
                               int32_t threshold, int sample_rate,
-                              int num_channels, struct int24 *buf24) {
+                              int num_channels) {
     /* Exact linear scan from the end (see find_first_above_threshold). */
     (void)sample_rate;
     if (buffer == NULL || total_samples <= 0 || num_channels <= 0) {
-        return total_samples;
+        return -1;
     }
     for (int i = total_samples - 1; i >= 0; i--) {
-        int32_t sample = read_sample(buffer, i, bytes_per_sample, buffer_size, buf24);
+        int32_t sample = read_sample(buffer, i, bytes_per_sample, buffer_size);
         if (sample_magnitude(sample, bytes_per_sample) > threshold) {
             /* Exclusive end of the frame containing the last loud sample */
             return align_frame_end_exclusive(i, num_channels, total_samples);
         }
     }
-    return total_samples;
+    return -1;
 }
 
 int find_trim_boundaries(const wav_header_t *header,
                          const unsigned char *buffer, int buffer_size,
                          double trim_start_percent, double trim_end_percent,
-                         int *first_sample_index, int *last_sample_index,
-                         struct int24 *buf24) {
+                         int *first_sample_index, int *last_sample_index) {
     int bytes_per_sample = header->bits_per_sample / 8;
     int total_samples = buffer_size / bytes_per_sample;
 
@@ -235,19 +229,24 @@ int find_trim_boundaries(const wav_header_t *header,
     /* Find first sample above threshold */
     if (trim_start_percent > 0) {
         int32_t threshold = calculate_threshold(bytes_per_sample, trim_start_percent);
-        *first_sample_index = find_first_above_threshold(buffer, buffer_size, total_samples,
-                                                         bytes_per_sample, threshold,
-                                                         header->sample_rate,
-                                                         header->num_channels, buf24);
+        int first = find_first_above_threshold(buffer, buffer_size, total_samples,
+                                               bytes_per_sample, threshold,
+                                               header->sample_rate,
+                                               header->num_channels);
+        /* No sample above threshold: the whole file is below the trim
+         * threshold, so trimming from the start removes all of it. */
+        *first_sample_index = (first < 0) ? total_samples : first;
     }
 
     /* Find last sample above threshold */
     if (trim_end_percent > 0) {
         int32_t threshold = calculate_threshold(bytes_per_sample, trim_end_percent);
-        *last_sample_index = find_last_above_threshold(buffer, buffer_size, total_samples,
-                                                       bytes_per_sample, threshold,
-                                                       header->sample_rate,
-                                                       header->num_channels, buf24);
+        int last = find_last_above_threshold(buffer, buffer_size, total_samples,
+                                             bytes_per_sample, threshold,
+                                             header->sample_rate,
+                                             header->num_channels);
+        /* No sample above threshold: trimming from the end removes all of it. */
+        *last_sample_index = (last < 0) ? 0 : last;
     }
 
     return 0;
@@ -261,6 +260,9 @@ double *create_fade_lut(int fade_samples, int curve_type, int direction) {
     /* FIX #3: Handle edge case where fade_samples <= 1 */
     if (fade_samples <= 1) {
         return NULL;  /* No fade needed for 0 or 1 samples */
+    }
+    if ((size_t)fade_samples > SIZE_MAX / sizeof(double)) {
+        return NULL;  /* Allocation size would overflow size_t */
     }
 
     double *lut = (double *)malloc((size_t)fade_samples * sizeof(double));
@@ -299,7 +301,7 @@ double *create_fade_lut(int fade_samples, int curve_type, int direction) {
 
 void apply_fade(const wav_header_t *header, unsigned char *buffer,
                 int buffer_size, int fade_duration, int direction,
-                int curve_type, struct int24 *buf24) {
+                int curve_type) {
     int fade_samples = duration_to_samples(fade_duration, header->sample_rate);
     if (fade_samples < 0) {
         /* Overflow detected in duration_to_samples */
@@ -359,16 +361,16 @@ void apply_fade(const wav_header_t *header, unsigned char *buffer,
         double fade_factor = fade_lut[lut_index];
 
         /* Read, apply fade, and write back */
-        int32_t original_sample = read_sample(buffer, i, bytes_per_sample, buffer_size, buf24);
+        int32_t original_sample = read_sample(buffer, i, bytes_per_sample, buffer_size);
 
         /* Handle 8-bit unsigned offset (silence = 128) */
         if (bytes_per_sample == 1) {
             original_sample -= 128;
             int32_t faded_sample = (int32_t)(original_sample * fade_factor);
-            write_sample(buffer, i, bytes_per_sample, buffer_size, faded_sample + 128, buf24);
+            write_sample(buffer, i, bytes_per_sample, buffer_size, faded_sample + 128);
         } else {
             int32_t faded_sample = (int32_t)(original_sample * fade_factor);
-            write_sample(buffer, i, bytes_per_sample, buffer_size, faded_sample, buf24);
+            write_sample(buffer, i, bytes_per_sample, buffer_size, faded_sample);
         }
     }
 
@@ -428,6 +430,11 @@ unsigned char *create_padded_buffer(const unsigned char *input, int input_size,
         !safe_add_int(temp_size, pad_end_bytes, output_size)) {
         LOG_ERROR("Error: Total padding (%d + %d ms) would cause buffer size overflow\n",
                   pad_start_ms, pad_end_ms);
+        return NULL;
+    }
+    if ((int64_t)*output_size > MAX_AUDIO_SIZE) {
+        LOG_ERROR("Error: Padded audio size (%d bytes) exceeds maximum allowed (%lld bytes)\n",
+                  *output_size, (long long)MAX_AUDIO_SIZE);
         return NULL;
     }
 
@@ -527,14 +534,8 @@ int process_audio(audio_fader_context_t *ctx, const wav_header_t *header,
     if (needs_trim) {
         if (find_trim_boundaries(header, input_data, input_size,
                                 ctx->options.trim_start, ctx->options.trim_end,
-                                &first_sample, &last_sample,
-                                &ctx->sample24_buffer) != 0) {
+                                &first_sample, &last_sample) != 0) {
             return 1;
-        }
-
-        /* Default to whole buffer if no trimming */
-        if (last_sample == 0) {
-            last_sample = total_samples;
         }
 
         /* Validate trim didn't remove everything */
@@ -590,15 +591,33 @@ int process_audio(audio_fader_context_t *ctx, const wav_header_t *header,
         current_size = input_size;
     }
 
+    /* Fades must fit within the (possibly trimmed) audio. The earlier
+     * option validation only knows the original file duration. */
+    if (ctx->options.fade_in > 0 || ctx->options.fade_out > 0) {
+        int64_t frames = (int64_t)current_size / bytes_per_sample /
+                         header->num_channels;
+        int64_t duration_ms = frames * 1000 / header->sample_rate;
+        int64_t combined_fade_ms = (int64_t)ctx->options.fade_in +
+                                   (int64_t)ctx->options.fade_out;
+        if (combined_fade_ms > duration_ms) {
+            LOG_ERROR("Error: Combined fade duration (%lld ms) exceeds trimmed audio length (%lld ms)\n",
+                      (long long)combined_fade_ms, (long long)duration_ms);
+            if (working_buffer != NULL) {
+                free(working_buffer);
+            }
+            return 1;
+        }
+    }
+
     /* Phase 2: Fade (done in-place, no new allocation) */
     if (ctx->options.fade_in > 0) {
         apply_fade(header, current_buffer, current_size, ctx->options.fade_in,
-                   FADE_DIRECTION_IN, ctx->options.fade_curve, &ctx->sample24_buffer);
+                   FADE_DIRECTION_IN, ctx->options.fade_curve);
     }
 
     if (ctx->options.fade_out > 0) {
         apply_fade(header, current_buffer, current_size, ctx->options.fade_out,
-                   FADE_DIRECTION_OUT, ctx->options.fade_curve, &ctx->sample24_buffer);
+                   FADE_DIRECTION_OUT, ctx->options.fade_curve);
     }
 
     /* Phase 3: Pad (only allocate if actually padding) */

@@ -333,6 +333,11 @@ int write_output(audio_fader_context_t *ctx, wav_header_t *header,
         LOG_ERROR("Error: Nothing to write (%d bytes)\n", data_size);
         return 1;
     }
+    if ((int64_t)data_size > MAX_AUDIO_SIZE) {
+        LOG_ERROR("Error: Audio data size (%d bytes) exceeds maximum allowed (%lld bytes)\n",
+                  data_size, (long long)MAX_AUDIO_SIZE);
+        return 1;
+    }
 
     if (!ctx->options.force_overwrite) {
 #ifndef _WIN32
@@ -355,6 +360,7 @@ int write_output(audio_fader_context_t *ctx, wav_header_t *header,
             LOG_ERROR("Error: Cannot open output file '%s': %s\n",
                       ctx->options.output_filename, strerror(errno));
             close(fd);
+            remove(ctx->options.output_filename);
             return 1;
         }
 #else
@@ -384,14 +390,17 @@ int write_output(audio_fader_context_t *ctx, wav_header_t *header,
     }
 
     /* Update header with new sizes */
+    int pad_byte = data_size & 1;
     header->subchunk2_size = data_size;
-    header->chunk_size = data_size + WAV_HEADER_EXTRA_SIZE;
+    header->chunk_size = (int32_t)((int64_t)data_size +
+                                   WAV_HEADER_EXTRA_SIZE + pad_byte);
     memcpy(header->subchunk2_id, WAV_DATA_ID, 4);
 
     /* Write header */
     if (fwrite(header, sizeof(wav_header_t), 1, output_file) != 1) {
         LOG_ERROR("Error: Failed to write WAV header to '%s'\n", ctx->options.output_filename);
         fclose(output_file);
+        remove(ctx->options.output_filename);
         return 1;
     }
 
@@ -400,9 +409,27 @@ int write_output(audio_fader_context_t *ctx, wav_header_t *header,
         LOG_ERROR("Error: Failed to write audio data to '%s' (%d bytes)\n",
                   ctx->options.output_filename, data_size);
         fclose(output_file);
+        remove(ctx->options.output_filename);
         return 1;
     }
 
-    fclose(output_file);
+    /* RIFF chunks are word-aligned: pad odd-sized data payloads. */
+    if (pad_byte) {
+        unsigned char pad = 0;
+        if (fwrite(&pad, 1, 1, output_file) != 1) {
+            LOG_ERROR("Error: Failed to write WAV padding byte to '%s'\n",
+                      ctx->options.output_filename);
+            fclose(output_file);
+            remove(ctx->options.output_filename);
+            return 1;
+        }
+    }
+
+    if (fclose(output_file) != 0) {
+        LOG_ERROR("Error: Failed to finalize output file '%s': %s\n",
+                  ctx->options.output_filename, strerror(errno));
+        remove(ctx->options.output_filename);
+        return 1;
+    }
     return 0;
 }

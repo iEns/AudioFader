@@ -82,7 +82,7 @@ int cleanup_and_exit(unsigned char *input_data, unsigned char *output_data,
 
     /* Do NOT free input_filename/output_filename - they point to argv[] */
 
-    if (start_time != 0 && exit_code == 0) {
+    if (start_time != 0 && exit_code == 0 && g_verbosity >= VERBOSITY_NORMAL) {
         double elapsed = (double)(clock() - start_time) / CLOCKS_PER_SEC;
         printf("\nFinished processing file in %f seconds.\n\n", elapsed);
     }

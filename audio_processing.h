@@ -19,12 +19,10 @@
  * @param index Sample index (not byte index)
  * @param bytes_per_sample Number of bytes per sample (1, 2, 3, or 4)
  * @param buffer_size Total buffer size in bytes (for bounds checking)
- * @param buf24 Pointer to int24 buffer for 24-bit operations
  * @return Sample value as signed 32-bit integer, or 0 if out of bounds
  */
 int32_t read_sample(const unsigned char *buffer, int index,
-                    int bytes_per_sample, int buffer_size,
-                    struct int24 *buf24);
+                    int bytes_per_sample, int buffer_size);
 
 /**
  * Write a sample value to buffer at the specified index.
@@ -34,11 +32,10 @@ int32_t read_sample(const unsigned char *buffer, int index,
  * @param bytes_per_sample Number of bytes per sample (1, 2, 3, or 4)
  * @param buffer_size Total buffer size in bytes (for bounds checking)
  * @param value Sample value to write
- * @param buf24 Pointer to int24 buffer for 24-bit operations
  * @return 1 on success, 0 if out of bounds
  */
 int write_sample(unsigned char *buffer, int index, int bytes_per_sample,
-                 int buffer_size, int32_t value, struct int24 *buf24);
+                 int buffer_size, int32_t value);
 
 /**
  * Calculate threshold value for trim operations.
@@ -74,13 +71,12 @@ int duration_to_samples(int duration_ms, int sample_rate);
  * @param threshold Threshold value
  * @param sample_rate Sample rate
  * @param num_channels Number of channels
- * @param buf24 Pointer to int24 buffer
- * @return Index of first sample above threshold
+ * @return Index of first sample above threshold, or -1 if none found
  */
 int find_first_above_threshold(const unsigned char *buffer, int buffer_size,
                                int total_samples, int bytes_per_sample,
                                int32_t threshold, int sample_rate,
-                               int num_channels, struct int24 *buf24);
+                               int num_channels);
 
 /**
  * Find last sample above threshold using an exact linear search.
@@ -92,13 +88,12 @@ int find_first_above_threshold(const unsigned char *buffer, int buffer_size,
  * @param threshold Threshold value
  * @param sample_rate Sample rate
  * @param num_channels Number of channels
- * @param buf24 Pointer to int24 buffer
- * @return Index of last sample above threshold
+ * @return Exclusive end index of last frame above threshold, or -1 if none found
  */
 int find_last_above_threshold(const unsigned char *buffer, int buffer_size,
                               int total_samples, int bytes_per_sample,
                               int32_t threshold, int sample_rate,
-                              int num_channels, struct int24 *buf24);
+                              int num_channels);
 
 /**
  * Find trim boundaries in audio buffer.
@@ -110,14 +105,12 @@ int find_last_above_threshold(const unsigned char *buffer, int buffer_size,
  * @param trim_end_percent End trim threshold percentage
  * @param first_sample_index Pointer to store first sample index
  * @param last_sample_index Pointer to store last sample index
- * @param buf24 Pointer to int24 buffer
  * @return 0 on success
  */
 int find_trim_boundaries(const wav_header_t *header,
                          const unsigned char *buffer, int buffer_size,
                          double trim_start_percent, double trim_end_percent,
-                         int *first_sample_index, int *last_sample_index,
-                         struct int24 *buf24);
+                         int *first_sample_index, int *last_sample_index);
 
 /**
  * Create fade curve lookup table.
@@ -141,11 +134,10 @@ double *create_fade_lut(int fade_samples, int curve_type, int direction);
  * @param fade_duration Duration in milliseconds
  * @param direction FADE_DIRECTION_IN or FADE_DIRECTION_OUT
  * @param curve_type Fade curve type (0=linear, 1=Bezier, 2=logarithmic)
- * @param buf24 Pointer to int24 buffer
  */
 void apply_fade(const wav_header_t *header, unsigned char *buffer,
                 int buffer_size, int fade_duration, int direction,
-                int curve_type, struct int24 *buf24);
+                int curve_type);
 
 /**
  * Create a padded audio buffer.

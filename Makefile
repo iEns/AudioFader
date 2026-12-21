@@ -5,22 +5,30 @@
 
 # Project information
 PROJECT = audiofader
-VERSION = 1.0.2
+VERSION = 1.0.3
 
 # Source files (multi-file structure)
 SRCS = audiofader.c wav_io.c audio_processing.c options.c ui.c
 HDRS = common.h wav_io.h audio_processing.h options.h ui.h
 
 # Platform detection
-UNAME_S := $(shell uname -s 2>/dev/null || echo Windows)
+# Normalize Windows shells (MinGW/MSYS/Cygwin) so they use the Windows block.
+ifeq ($(OS),Windows_NT)
+    UNAME_S := Windows
+else
+    UNAME_S := $(shell uname -s 2>/dev/null || echo Windows)
+    ifneq (,$(filter MINGW% MSYS% CYGWIN%,$(UNAME_S)))
+        UNAME_S := Windows
+    endif
+endif
 UNAME_M := $(shell uname -m 2>/dev/null || echo unknown)
 
 # =============================================================================
 # Compiler Configuration
 # =============================================================================
 
-# Default compiler
-CC ?= gcc
+# Default compiler (command-line `make CC=...` still overrides this)
+CC = gcc
 
 # Common compiler flags
 CFLAGS_COMMON = -std=c99 -Wall -Wextra -Wpedantic
@@ -114,11 +122,15 @@ info:
 # Clean build artifacts
 clean:
 	@echo "Cleaning build artifacts..."
-	-$(RM) $(PROJECT) $(PROJECT).exe 2>/dev/null || true
-	-$(RM) *.o *.obj 2>/dev/null || true
-	-$(RM) -r build 2>/dev/null || true
-	-$(RM) tests/test_trim tests/test_trim.exe 2>/dev/null || true
-	-$(RM) tests/tmp_io_test.wav tests/tmp_exists_guard.wav 2>/dev/null || true
+	-$(RM) $(PROJECT) $(PROJECT).exe
+	-$(RM) *.o *.obj
+ifeq ($(UNAME_S),Windows)
+	-@if exist build rmdir /S /Q build
+else
+	-$(RM) -r build
+endif
+	-$(RM) tests/test_trim tests/test_trim.exe
+	-$(RM) tests/tmp_io_test.wav tests/tmp_exists_guard.wav
 	@echo "Clean complete."
 
 # Install to system

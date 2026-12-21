@@ -5,6 +5,29 @@ All notable changes to AudioFader will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.3] - 2026-12-21
+
+### Fixed
+- `--quiet` now suppresses all normal output (banner, options, header
+  statistics, dry-run details, and timing), leaving only errors.
+- Reject non-finite numeric option values such as `nan`.
+- Enforce `MAX_AUDIO_SIZE` on padded output and prevent RIFF chunk-size
+  integer overflow.
+- Write the required RIFF pad byte for odd-sized data chunks.
+- Report output write and `fclose()` failures, and remove partial output
+  files when writing fails.
+- Trim all-silent files when trim options are set instead of silently
+  leaving them unchanged.
+- Validate combined fade duration against the post-trim audio length.
+- Complete progress reporting after the output file is written.
+- Prevent fade lookup-table allocation overflow on 32-bit builds.
+
+### Changed
+- Removed the unused, GCC-specific `struct int24` and the unused `buf24`
+  parameters from the audio-processing API.
+- The Makefile now defaults to `gcc` and recognizes MinGW/MSYS/Cygwin as
+  Windows for build configuration.
+
 ## [1.0.0] - 2026-01-09
 
 ### First Stable Release

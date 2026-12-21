@@ -49,6 +49,18 @@ Version history:
                         - Defined constants for magic numbers
                         - Added LOG_WARN macro
                         - Standardized error handling patterns
+1.0.3       2026-12-21  Bug fixes and cleanup:
+                        - --quiet now suppresses all normal output
+                        - Reject non-finite numeric option values (e.g. nan)
+                        - Enforce MAX_AUDIO_SIZE on padded output and prevent
+                          RIFF chunk-size overflow
+                        - Pad odd-sized WAV data chunks and handle write/close
+                          failures cleanly
+                        - Trim all-silent audio when trim options are set
+                        - Validate fade durations against post-trim audio length
+                        - Correct progress completion timing
+                        - Remove unused GCC-specific int24 helper
+                        - Fix Makefile compiler default and Windows detection
 */
 
 #include "common.h"
@@ -80,8 +92,6 @@ int main(int argc, char *argv[]) {
     int output_size = 0;
     progress_tracker_t progress = {0};
 
-    print_title();
-
     /* Phase 1: Parse and validate options */
     int parse_result = parse_options(argc, argv, &ctx);
     if (parse_result == 2) {
@@ -91,6 +101,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    print_title();
     print_options_used(&ctx);
 
     /* Initialize progress tracking (4 main phases) */
@@ -124,18 +135,20 @@ int main(int argc, char *argv[]) {
 
     /* Phase 4: Write output file (or skip if dry-run) */
     progress_update(&progress, ctx.options.dry_run ? "Dry-run complete" : "Writing output file");
-    progress_done();
 
     /* FIX #6: Implement --dry-run - skip file write */
     if (ctx.options.dry_run) {
-        printf("\n[DRY-RUN] Would write %d bytes to '%s'\n", output_size, ctx.options.output_filename);
-        printf("[DRY-RUN] No output file was created.\n");
+        progress_done();
+        LOG_INFO("\n[DRY-RUN] Would write %d bytes to '%s'\n", output_size, ctx.options.output_filename);
+        LOG_INFO("[DRY-RUN] No output file was created.\n");
         return cleanup_and_exit(input_data, output_data, &ctx, start_time, 0);
     }
 
     if (write_output(&ctx, &header, output_data, output_size) != 0) {
+        progress_done();
         return cleanup_and_exit(input_data, output_data, &ctx, 0, 1);
     }
+    progress_done();
 
     /* Phase 5: Cleanup and exit */
     return cleanup_and_exit(input_data, output_data, &ctx, start_time, 0);
