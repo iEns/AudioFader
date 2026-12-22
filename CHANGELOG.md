@@ -5,7 +5,7 @@ All notable changes to AudioFader will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.0.5] - 2026-12-22
 
 ### Fixed
 - `--force` now writes regular outputs to a temporary file and replaces the
@@ -24,6 +24,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Public audio-processing entry points reject unsupported bit depths,
   unaligned/invalid trim arguments, and option sums that would overflow int.
 - Progress output is terminated before errors or warnings are printed.
+- `--help` now takes precedence over input/output same-file validation while
+  still being rejected when passed as an option value.
+- Public load, write, validation, and fade/pad entry points reject NULL
+  arguments, unsupported channel counts, unaligned frames, invalid fade
+  parameters, and over-long Windows path buffers instead of crashing,
+  silently accepting, or misreporting them.
 
 ## [1.0.4] - 2026-12-21
 

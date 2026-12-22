@@ -75,6 +75,15 @@ Version history:
                         - Do not remove pre-existing output files on failure
                         - Fix Makefile Windows shell detection and macOS x64
                           release runner
+1.0.5       2026-12-22  Review hardening and release polish:
+                        - Replace --force outputs atomically and probe
+                          existing outputs without opening them for --dry-run
+                        - Scan RIFF chunks for fmt/data so files with metadata
+                          chunks before fmt load correctly
+                        - Harden public APIs with NULL, geometry, alignment and
+                          fade parameter validation
+                        - Make --help take precedence over same-file checks
+                        - Always relink in Make and fix platform build recipes
 */
 
 #include "common.h"
