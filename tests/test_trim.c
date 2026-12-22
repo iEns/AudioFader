@@ -845,6 +845,8 @@ static void test_api_guards(void) {
     CHECK(find_trim_boundaries(NULL, buf, (int)sizeof(buf), 1.0, 1.0,
                                &first, &last) != 0,
           "find_trim_boundaries rejects NULL header");
+    CHECK(validate_wav_header(NULL) != 0,
+          "validate_wav_header rejects NULL header");
 
     hdr.bits_per_sample = 12;
     CHECK(apply_fade(&hdr, buf, (int)sizeof(buf), 1, FADE_DIRECTION_IN,
@@ -855,7 +857,32 @@ static void test_api_guards(void) {
     hdr.sample_rate = 8000;
     hdr.num_channels = 1;
     hdr.bits_per_sample = 16;
-    hdr.subchunk2_size = 16000; /* 1000 ms */
+    CHECK(apply_fade(&hdr, buf, (int)sizeof(buf), 1, 99,
+                     FADE_CURVE_LINEAR) != 0,
+          "apply_fade rejects invalid direction");
+    CHECK(apply_fade(&hdr, buf, (int)sizeof(buf), 1, FADE_DIRECTION_IN,
+                     99) != 0,
+          "apply_fade rejects invalid curve type");
+    hdr.num_channels = 2;
+    hdr.subchunk2_size = 16000; /* frame-aligned: 16000 % 4 == 0 */
+    CHECK(apply_fade(&hdr, buf, (int)sizeof(buf) - 1, 1, FADE_DIRECTION_IN,
+                     FADE_CURVE_LINEAR) != 0,
+          "apply_fade rejects unaligned frame data");
+    memset(&opts, 0, sizeof(opts));
+    hdr.num_channels = 3;
+    CHECK(validate_options_with_audio(&opts, &hdr) != 0,
+          "validate_options_with_audio rejects unsupported channel count");
+    hdr.num_channels = 2;
+    {
+        int pad_size = 0;
+        CHECK(create_padded_buffer(buf, (int)sizeof(buf) - 1, &hdr, 1, 1,
+                                   &pad_size) == NULL,
+              "padding rejects unaligned frame data");
+        CHECK(create_padded_buffer(buf, (int)sizeof(buf), &hdr, -1, 0,
+                                   &pad_size) == NULL,
+              "padding rejects negative padding");
+    }
+    hdr.num_channels = 1;
 
     memset(&opts, 0, sizeof(opts));
     opts.fade_in = INT_MAX;
@@ -1050,6 +1077,11 @@ static void test_help_not_treated_as_value(void) {
     char *argv1[] = {"prog", "in.wav", "out.wav", "--padstart", "--help"};
     CHECK(parse_options(5, argv1, &ctx) == 1,
           "--help as an option value is rejected, not treated as help");
+
+    memset(&ctx, 0, sizeof(ctx));
+    char *argv2[] = {"prog", "same.wav", "same.wav", "--help"};
+    CHECK(parse_options(4, argv2, &ctx) == 2,
+          "--help takes precedence over same-input/output validation");
 }
 
 int main(void) {

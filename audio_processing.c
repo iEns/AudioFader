@@ -339,6 +339,15 @@ int apply_fade(const wav_header_t *header, unsigned char *buffer,
         LOG_ERROR("Error: Invalid parameters for fade\n");
         return 1;
     }
+    if (direction != FADE_DIRECTION_IN &&
+        direction != FADE_DIRECTION_OUT) {
+        LOG_ERROR("Error: Invalid fade direction (%d)\n", direction);
+        return 1;
+    }
+    if (curve_type < 0 || curve_type >= NUM_FADE_CURVES) {
+        LOG_ERROR("Error: Invalid fade curve type (%d)\n", curve_type);
+        return 1;
+    }
 
     int fade_samples = duration_to_samples(fade_duration, header->sample_rate);
     if (fade_samples < 0) {
@@ -354,6 +363,10 @@ int apply_fade(const wav_header_t *header, unsigned char *buffer,
         return 1;
     }
     int bytes_per_sample = header->bits_per_sample / 8;
+    if (buffer_size % (bytes_per_sample * header->num_channels) != 0) {
+        LOG_ERROR("Error: Audio data is not aligned to frame boundaries\n");
+        return 1;
+    }
     int total_samples = buffer_size / bytes_per_sample;
 
     /* 64-bit channel multiplication: fade_samples can approach INT_MAX at
@@ -450,7 +463,7 @@ unsigned char *create_padded_buffer(const unsigned char *input, int input_size,
         LOG_ERROR("Error: Padding duration cannot be negative\n");
         return NULL;
     }
-    if (header->num_channels <= 0 ||
+    if ((header->num_channels != 1 && header->num_channels != 2) ||
         (header->bits_per_sample != 8 && header->bits_per_sample != 16 &&
          header->bits_per_sample != 24 && header->bits_per_sample != 32) ||
         header->sample_rate <= 0) {
@@ -461,6 +474,10 @@ unsigned char *create_padded_buffer(const unsigned char *input, int input_size,
                              (int64_t)(header->bits_per_sample / 8);
     if (frame_bytes_64 <= 0 || frame_bytes_64 > INT_MAX) {
         LOG_ERROR("Error: Invalid frame size for padding\n");
+        return NULL;
+    }
+    if (input_size % (int)frame_bytes_64 != 0) {
+        LOG_ERROR("Error: Audio data is not aligned to frame boundaries\n");
         return NULL;
     }
 
@@ -536,7 +553,8 @@ int validate_options_with_audio(const options_t *options, const wav_header_t *he
     }
 
     int sample_rate = header->sample_rate;
-    if (sample_rate <= 0 || header->num_channels <= 0 ||
+    if (sample_rate <= 0 ||
+        (header->num_channels != 1 && header->num_channels != 2) ||
         header->subchunk2_size <= 0 ||
         (header->bits_per_sample != 8 && header->bits_per_sample != 16 &&
          header->bits_per_sample != 24 && header->bits_per_sample != 32)) {
@@ -545,6 +563,11 @@ int validate_options_with_audio(const options_t *options, const wav_header_t *he
     }
     /* 64-bit: total_samples * 1000 overflows int for large files. */
     int64_t bytes_per_sample_64 = header->bits_per_sample / 8;
+    if (header->subchunk2_size %
+        (int)(bytes_per_sample_64 * header->num_channels) != 0) {
+        LOG_ERROR("Error: Audio data size is not aligned to frame boundaries\n");
+        return 1;
+    }
     int64_t total_samples_64 = (int64_t)header->subchunk2_size /
                                bytes_per_sample_64 / header->num_channels;
     int64_t duration_64 = total_samples_64 * 1000 / sample_rate;

@@ -255,20 +255,6 @@ int parse_options(int argc, char *argv[], audio_fader_context_t *ctx) {
     ctx->options.input_path_resolved = get_full_path(ctx->options.input_filename);
     ctx->options.output_path_resolved = get_full_path(ctx->options.output_filename);
 
-    /* Check that input and output are different (stat-based, so
-     * "in.wav" vs "./in.wav" is caught even when realpath() returns
-     * NULL for the not-yet-existing output file). */
-    if (paths_refer_to_same_file(ctx->options.input_filename,
-                                 ctx->options.output_filename,
-                                 ctx->options.input_path_resolved,
-                                 ctx->options.output_path_resolved)) {
-        LOG_ERROR("Error: Input and output file names cannot be the same\n");
-        LOG_ERROR("       Input:  %s\n", ctx->options.input_filename);
-        LOG_ERROR("       Output: %s\n", ctx->options.output_filename);
-        free_resolved_paths(ctx);
-        return 1;
-    }
-
     /* Parse command-line options */
     for (int i = 3; i < argc; i++) {
         if (strcmp(argv[i], "--fadein") == 0) {
@@ -369,6 +355,21 @@ int parse_options(int argc, char *argv[], audio_fader_context_t *ctx) {
             LOG_ERROR("       Use --help to see available options\n");
             goto error_cleanup;
         }
+    }
+
+    /* Check that input and output are different (stat-based, so
+     * "in.wav" vs "./in.wav" is caught even when realpath() returns
+     * NULL for the not-yet-existing output file). This runs after option
+     * parsing so --help still takes precedence over filename validation. */
+    if (paths_refer_to_same_file(ctx->options.input_filename,
+                                 ctx->options.output_filename,
+                                 ctx->options.input_path_resolved,
+                                 ctx->options.output_path_resolved)) {
+        LOG_ERROR("Error: Input and output file names cannot be the same\n");
+        LOG_ERROR("       Input:  %s\n", ctx->options.input_filename);
+        LOG_ERROR("       Output: %s\n", ctx->options.output_filename);
+        free_resolved_paths(ctx);
+        return 1;
     }
 
     /* Set global verbosity level for logging macros */

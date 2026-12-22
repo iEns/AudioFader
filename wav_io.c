@@ -35,6 +35,11 @@ typedef char wav_header_size_check[(sizeof(wav_header_t) == 44) ? 1 : -1];
  * ============================================================================ */
 
 int validate_wav_header(const wav_header_t *header) {
+    if (header == NULL) {
+        LOG_ERROR("Error: Invalid WAV header (null)\n");
+        return 1;
+    }
+
     if (strncmp(header->chunk_id, WAV_RIFF_ID, 4) != 0) {
         LOG_ERROR("Error: Input file is not a valid WAV file (missing RIFF header)\n");
         return 1;
@@ -296,14 +301,20 @@ int skip_to_data_chunk(FILE *file, const wav_header_t *header,
  * ============================================================================ */
 
 char *get_full_path(const char *path) {
+    if (path == NULL || *path == '\0') {
+        return NULL;
+    }
 #ifdef _WIN32
     char *full_path = (char *)malloc(MAX_PATH);
     if (full_path == NULL) {
         return NULL;
     }
-    if (GetFullPathName(path, MAX_PATH, full_path, NULL) == 0) {
-        free(full_path);
-        return NULL;
+    {
+        DWORD length = GetFullPathNameA(path, MAX_PATH, full_path, NULL);
+        if (length == 0 || length >= MAX_PATH) {
+            free(full_path);
+            return NULL;
+        }
     }
     return full_path;
 #else
@@ -360,6 +371,14 @@ int load_wav_file(audio_fader_context_t *ctx, wav_header_t *header,
     FILE *input_file = NULL;
     unsigned char *data = NULL;
     int result = 1;  /* Default to error */
+
+    if (ctx == NULL || header == NULL || output_data == NULL ||
+        output_size == NULL || ctx->options.input_filename == NULL) {
+        LOG_ERROR("Error: Invalid arguments while loading WAV file\n");
+        return 1;
+    }
+    *output_data = NULL;
+    *output_size = 0;
 
     /* Open input file */
     input_file = fopen(ctx->options.input_filename, "rb");
@@ -640,6 +659,10 @@ int write_output(audio_fader_context_t *ctx, wav_header_t *header,
     char *temp_path = NULL;
     int created_here = 0;
 
+    if (ctx == NULL || header == NULL || ctx->options.output_filename == NULL) {
+        LOG_ERROR("Error: Invalid arguments while writing output\n");
+        return 1;
+    }
     if (data == NULL || data_size <= 0) {
         LOG_ERROR("Error: Nothing to write (%d bytes)\n", data_size);
         return 1;
