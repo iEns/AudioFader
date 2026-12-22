@@ -57,6 +57,14 @@
 #define INT24_MAX_SAMPLE 0x7FFFFF
 #define INT32_MAX_SAMPLE 0x7FFFFFFF
 
+/* Maximum sample magnitude for each supported PCM bit depth. 16/24-bit
+ * minimum samples have one more unit of magnitude than the corresponding
+ * positive maximum; 32-bit uses INT32_MAX_SAMPLE because 2147483648 does
+ * not fit in int32_t and sample_magnitude() clamps INT32_MIN to INT32_MAX. */
+#define INT8_MAX_MAGNITUDE 128
+#define INT16_MAX_MAGNITUDE 32768
+#define INT24_MAX_MAGNITUDE 8388608
+
 /* WAV file format identifiers */
 #define WAV_RIFF_ID "RIFF"
 #define WAV_WAVE_ID "WAVE"
@@ -156,6 +164,10 @@ typedef struct {
 
 extern verbosity_level_t g_verbosity;
 
+/* Non-zero while progress_update() has left an unterminated status line on
+ * stderr. Logging macros close that line before writing an error/warning. */
+extern int g_progress_active;
+
 /* Fade curve names */
 extern const char *FADE_CURVE_NAMES[];
 
@@ -163,11 +175,22 @@ extern const char *FADE_CURVE_NAMES[];
  * Logging Macros
  * ============================================================================ */
 
-#define LOG_ERROR(...) fprintf(stderr, __VA_ARGS__)
+#define LOG_ERROR(...) do { \
+    if (g_progress_active) { \
+        fputc('\n', stderr); \
+        g_progress_active = 0; \
+    } \
+    fprintf(stderr, __VA_ARGS__); \
+} while(0)
 
 #define LOG_WARN(...) do { \
-    if (g_verbosity >= VERBOSITY_NORMAL) \
+    if (g_verbosity >= VERBOSITY_NORMAL) { \
+        if (g_progress_active) { \
+            fputc('\n', stderr); \
+            g_progress_active = 0; \
+        } \
         fprintf(stderr, "Warning: " __VA_ARGS__); \
+    } \
 } while(0)
 
 #define LOG_INFO(...) do { \

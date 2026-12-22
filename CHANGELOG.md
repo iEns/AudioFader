@@ -5,6 +5,26 @@ All notable changes to AudioFader will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- `--force` now writes regular outputs to a temporary file and replaces the
+  destination only after the write succeeds, preserving existing output and
+  avoiding partial files when a write fails.
+- `--dry-run` uses a non-opening output existence check, so dangling symlinks
+  and unreadable entries are reported as existing and FIFOs cannot block it.
+- WAV loading now scans RIFF chunks from the start of the file instead of
+  assuming `fmt ` is at byte 12, supports chunks such as `JUNK`/`bext`/`LIST`
+  before `fmt `, validates the declared RIFF size and chunk bounds, and
+  rejects duplicate `fmt ` chunks or `data` before `fmt `.
+- `make` relinks on each invocation so `make debug`, `make release`, and
+  compiler/flag changes cannot silently reuse a stale binary.
+- 16/24-bit trim at 100% now uses the full negative magnitude, consistently
+  trimming full-scale negative samples.
+- Public audio-processing entry points reject unsupported bit depths,
+  unaligned/invalid trim arguments, and option sums that would overflow int.
+- Progress output is terminated before errors or warnings are printed.
+
 ## [1.0.4] - 2026-12-21
 
 ### Fixed

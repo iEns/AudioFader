@@ -54,6 +54,18 @@ int skip_to_data_chunk(FILE *file, const wav_header_t *header,
 char *get_full_path(const char *path);
 
 /**
+ * Test whether a directory entry exists at a path, without opening it.
+ *
+ * Unlike fopen(), this treats dangling symlinks and unreadable entries as
+ * existing and never blocks on FIFOs. It is used to make --dry-run report
+ * the same overwrite guard as the real output write.
+ *
+ * @param path Path to test
+ * @return 1 if the path exists, 0 if it does not, -1 if it cannot be checked
+ */
+int output_path_exists(const char *path);
+
+/**
  * Load and validate WAV file.
  *
  * Reads the WAV header, validates it, and loads all audio data into memory.
@@ -71,6 +83,8 @@ int load_wav_file(audio_fader_context_t *ctx, wav_header_t *header,
  * Write processed audio to output file.
  *
  * Updates the WAV header with new sizes and writes the complete file.
+ * Overwriting a regular output file requires --force and replaces it only
+ * after the new data has been fully written and closed.
  *
  * @param ctx Pointer to application context
  * @param header Pointer to WAV header (will be modified)

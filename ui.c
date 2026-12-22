@@ -14,6 +14,7 @@
  * ============================================================================ */
 
 verbosity_level_t g_verbosity = VERBOSITY_NORMAL;
+int g_progress_active = 0;
 
 const char *FADE_CURVE_NAMES[] = {"Linear", "Bezier", "Logarithmic"};
 
@@ -46,13 +47,15 @@ void progress_update(progress_tracker_t *tracker, const char *operation) {
     if (g_verbosity >= VERBOSITY_NORMAL) {
         fprintf(stderr, "\r[%3d%%] %s (%.1fs elapsed)", percent, operation, elapsed);
         fflush(stderr);
+        g_progress_active = 1;
     }
 }
 
 /* FIX #9: Removed unused tracker parameter */
 void progress_done(void) {
-    if (g_verbosity >= VERBOSITY_NORMAL) {
+    if (g_progress_active) {
         fprintf(stderr, "\n");
+        g_progress_active = 0;
     }
 }
 

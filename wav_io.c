@@ -110,78 +110,185 @@ int validate_wav_header(const wav_header_t *header) {
  * Chunk Navigation
  * ============================================================================ */
 
-int skip_to_data_chunk(FILE *file, const wav_header_t *header,
-                       long file_size, int32_t *data_chunk_size) {
-    if (file == NULL || header == NULL || data_chunk_size == NULL) {
-        LOG_ERROR("Error: Invalid arguments while reading WAV file\n");
+static uint16_t read_u16le(const unsigned char *bytes) {
+    return (uint16_t)((uint16_t)bytes[0] | ((uint16_t)bytes[1] << 8));
+}
+
+static uint32_t read_u32le(const unsigned char *bytes) {
+    return (uint32_t)bytes[0] |
+           ((uint32_t)bytes[1] << 8) |
+           ((uint32_t)bytes[2] << 16) |
+           ((uint32_t)bytes[3] << 24);
+}
+
+/**
+ * Scan RIFF chunks for the fmt and data chunks.
+ *
+ * RIFF does not require fmt to be the first chunk (JUNK/bext/LIST may appear
+ * before it), so no fixed header offset is assumed. Only chunks inside the
+ * declared RIFF chunk are parsed.
+ */
+static int parse_wav_chunks(FILE *file, long file_size, wav_header_t *header,
+                            int32_t *data_chunk_size, long *data_offset) {
+    unsigned char riff_header[12];
+    int have_fmt = 0;
+    int chunk_count = 0;
+
+    if (file_size < 12) {
+        LOG_ERROR("Error: Failed to read WAV header (file too small or corrupted)\n");
+        return 1;
+    }
+    if (fseek(file, 0, SEEK_SET) != 0) {
+        LOG_ERROR("Error: Failed to seek in WAV file (corrupted file?)\n");
+        return 1;
+    }
+    if (fread(riff_header, sizeof(riff_header), 1, file) != 1) {
+        LOG_ERROR("Error: Failed to read WAV header (file too small or corrupted)\n");
         return 1;
     }
 
-    /* Locate the first chunk after the fmt chunk. Deriving the offset from
-     * the fmt payload size (16 or 18 bytes) keeps 18-byte PCM fmt chunks and
-     * odd-sized chunk padding aligned. */
-    int fmt_total = (int)header->subchunk1_size;
-    int fmt_pad = fmt_total & 1;
-    int chunk_offset;
-    if (fmt_total < 0 ||
-        !safe_add_int(fmt_total, fmt_pad, &fmt_total) ||
-        !safe_add_int(fmt_total, (int)sizeof(sub_chunk_header_t), &fmt_total) ||
-        !safe_add_int(fmt_total, 12, &chunk_offset)) {
-        LOG_ERROR("Error: WAV file has invalid chunk sizes (integer overflow detected)\n");
+    memset(header, 0, sizeof(*header));
+    memcpy(header->chunk_id, riff_header, 4);
+    memcpy(header->format, riff_header + 8, 4);
+    if (strncmp(header->chunk_id, WAV_RIFF_ID, 4) != 0) {
+        LOG_ERROR("Error: Input file is not a valid WAV file (missing RIFF header)\n");
+        return 1;
+    }
+    if (strncmp(header->format, WAV_WAVE_ID, 4) != 0) {
+        LOG_ERROR("Error: Input file is not a valid WAV file (missing WAVE format identifier)\n");
         return 1;
     }
 
-    sub_chunk_header_t subchunk_header;
-    int chunk_count = 0;  /* FIX #7: Add chunk count limit */
+    uint32_t riff_size = read_u32le(riff_header + 4);
+    if (riff_size < 4 || riff_size > (uint32_t)INT32_MAX) {
+        LOG_ERROR("Error: Invalid RIFF chunk size (%lu bytes)\n", (unsigned long)riff_size);
+        return 1;
+    }
+    header->chunk_size = (int32_t)riff_size;
+    int64_t riff_end = (int64_t)8 + (int64_t)header->chunk_size;
+    if (riff_end > (int64_t)file_size) {
+        LOG_ERROR("Error: RIFF chunk size (%d bytes) exceeds file size (%ld bytes)\n",
+                  header->chunk_size, file_size);
+        return 1;
+    }
 
-    while (chunk_count < MAX_WAV_CHUNKS) {
+    int64_t chunk_offset = 12;
+    while (chunk_offset + 8 <= riff_end) {
+        unsigned char chunk_header[8];
+
+        if (chunk_count >= MAX_WAV_CHUNKS) {
+            LOG_ERROR("Error: WAV file has too many chunks (%d), possibly malformed\n",
+                      MAX_WAV_CHUNKS);
+            return 1;
+        }
         chunk_count++;
 
-        if (fseek(file, chunk_offset, SEEK_SET) != 0) {
+        if (fseek(file, (long)chunk_offset, SEEK_SET) != 0) {
             LOG_ERROR("Error: Failed to seek in WAV file (corrupted file?)\n");
             return 1;
         }
-
-        if (fread(&subchunk_header, sizeof(sub_chunk_header_t), 1, file) != 1) {
+        if (fread(chunk_header, sizeof(chunk_header), 1, file) != 1) {
             LOG_ERROR("Error: Failed to read WAV subchunk header (truncated file?)\n");
             return 1;
         }
 
-        *data_chunk_size = subchunk_header.subchunk_size;
-
-        /* The chunk payload must fit in the remaining file. */
-        if (*data_chunk_size < 0 ||
-            (int64_t)*data_chunk_size >
-                (int64_t)file_size - ((int64_t)chunk_offset + 8)) {
-            LOG_ERROR("Error: Invalid chunk size in WAV file (%d bytes, file size: %ld bytes)\n",
-                      *data_chunk_size, file_size);
+        uint32_t chunk_size_u = read_u32le(chunk_header + 4);
+        if (chunk_size_u > (uint32_t)INT32_MAX) {
+            LOG_ERROR("Error: Invalid chunk size in WAV file (%lu bytes)\n",
+                      (unsigned long)chunk_size_u);
+            return 1;
+        }
+        int32_t chunk_size = (int32_t)chunk_size_u;
+        int64_t payload_offset = chunk_offset + 8;
+        int64_t payload_end = payload_offset + chunk_size;
+        if (payload_end > riff_end) {
+            LOG_ERROR("Error: Chunk '%.4s' (%d bytes) extends beyond the RIFF chunk\n",
+                      chunk_header, chunk_size);
             return 1;
         }
 
-        if (strncmp(subchunk_header.subchunk_id, WAV_DATA_ID, 4) == 0) {
-            return 0;  /* Found data chunk */
+        if (memcmp(chunk_header, WAV_FMT_ID, 4) == 0) {
+            unsigned char fmt_payload[18];
+            uint32_t sample_rate;
+            uint32_t byte_rate;
+
+            if (have_fmt) {
+                LOG_ERROR("Error: WAV file contains more than one fmt chunk\n");
+                return 1;
+            }
+            if (chunk_size != 16 && chunk_size != 18) {
+                LOG_ERROR("Error: Unsupported WAV fmt chunk size (%d, expected 16 or 18 for PCM)\n",
+                          chunk_size);
+                LOG_ERROR("       Only uncompressed PCM WAV files are supported\n");
+                return 1;
+            }
+            if (fread(fmt_payload, (size_t)chunk_size, 1, file) != 1) {
+                LOG_ERROR("Error: Failed to read WAV fmt chunk (truncated file?)\n");
+                return 1;
+            }
+
+            memcpy(header->subchunk1_id, WAV_FMT_ID, 4);
+            header->subchunk1_size = chunk_size;
+            header->audio_format = (int16_t)read_u16le(fmt_payload);
+            header->num_channels = (int16_t)read_u16le(fmt_payload + 2);
+            sample_rate = read_u32le(fmt_payload + 4);
+            byte_rate = read_u32le(fmt_payload + 8);
+            header->block_align = (int16_t)read_u16le(fmt_payload + 12);
+            header->bits_per_sample = (int16_t)read_u16le(fmt_payload + 14);
+            if (sample_rate > (uint32_t)INT32_MAX || byte_rate > (uint32_t)INT32_MAX) {
+                LOG_ERROR("Error: Invalid WAV fmt chunk fields (value too large)\n");
+                return 1;
+            }
+            header->sample_rate = (int32_t)sample_rate;
+            header->byte_rate = (int32_t)byte_rate;
+
+            if (validate_wav_header(header) != 0) {
+                return 1;
+            }
+            have_fmt = 1;
+        } else if (memcmp(chunk_header, WAV_DATA_ID, 4) == 0) {
+            if (!have_fmt) {
+                LOG_ERROR("Error: Input file is not a valid WAV file (missing fmt chunk before data)\n");
+                return 1;
+            }
+            *data_chunk_size = chunk_size;
+            *data_offset = (long)payload_offset;
+            return 0;
         }
 
-        /* Safely calculate next chunk position (word-aligned: odd payload + 1 pad byte) */
-        int next_offset;
-        int payload_padded = *data_chunk_size;
-        int pad = (payload_padded & 1);
-        if (!safe_add_int(payload_padded, pad, &payload_padded) ||
-            !safe_add_int(payload_padded, (int)sizeof(sub_chunk_header_t), &next_offset) ||
-            !safe_add_int(chunk_offset, next_offset, &chunk_offset)) {
-            LOG_ERROR("Error: WAV file has invalid chunk sizes (integer overflow detected)\n");
-            return 1;
-        }
-
-        if (chunk_offset >= file_size || chunk_offset < 0) {
-            LOG_ERROR("Error: WAV file is corrupted (no data chunk found before end of file)\n");
-            return 1;
+        /* Chunks are word-aligned: an odd payload is followed by a pad byte. */
+        chunk_offset = payload_end + (chunk_size & 1);
+        if (chunk_offset > riff_end) {
+            chunk_offset = riff_end;
         }
     }
 
-    /* FIX #7: Reached chunk limit */
-    LOG_ERROR("Error: WAV file has too many chunks (%d), possibly malformed\n", MAX_WAV_CHUNKS);
+    if (!have_fmt) {
+        LOG_ERROR("Error: Input file is not a valid WAV file (missing fmt chunk)\n");
+    } else {
+        LOG_ERROR("Error: WAV file is corrupted (no data chunk found before end of file)\n");
+    }
     return 1;
+}
+
+int skip_to_data_chunk(FILE *file, const wav_header_t *header,
+                       long file_size, int32_t *data_chunk_size) {
+    wav_header_t parsed;
+    long data_offset;
+
+    if (file == NULL || header == NULL || data_chunk_size == NULL) {
+        LOG_ERROR("Error: Invalid arguments while reading WAV file\n");
+        return 1;
+    }
+    if (parse_wav_chunks(file, file_size, &parsed, data_chunk_size,
+                         &data_offset) != 0) {
+        return 1;
+    }
+    if (fseek(file, data_offset, SEEK_SET) != 0) {
+        LOG_ERROR("Error: Failed to seek to audio data (corrupted file?)\n");
+        return 1;
+    }
+    return 0;
 }
 
 /* ============================================================================
@@ -204,6 +311,46 @@ char *get_full_path(const char *path) {
 #endif
 }
 
+/**
+ * Test whether any directory entry exists at path, without opening it.
+ *
+ * This mirrors the exclusive-create overwrite guard much more closely than
+ * fopen(..., "rb"): dangling symlinks and unreadable entries count as
+ * existing, and opening a FIFO cannot block the dry run.
+ *
+ * @return 1 if the path exists, 0 if it does not, -1 if it cannot be checked
+ */
+int output_path_exists(const char *path) {
+    if (path == NULL) {
+        return -1;
+    }
+#ifdef _WIN32
+    {
+        DWORD attributes = GetFileAttributesA(path);
+        DWORD error;
+        if (attributes != INVALID_FILE_ATTRIBUTES) {
+            return 1;
+        }
+        error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+            return 0;
+        }
+        return -1;
+    }
+#else
+    {
+        struct stat entry;
+        if (lstat(path, &entry) == 0) {
+            return 1;
+        }
+        if (errno == ENOENT || errno == ENOTDIR) {
+            return 0;
+        }
+        return -1;
+    }
+#endif
+}
+
 /* ============================================================================
  * File Loading
  * ============================================================================ */
@@ -222,13 +369,6 @@ int load_wav_file(audio_fader_context_t *ctx, wav_header_t *header,
         return 1;
     }
 
-    /* Read header */
-    if (fread(header, sizeof(wav_header_t), 1, input_file) != 1) {
-        LOG_ERROR("Error: Failed to read WAV header from '%s' (file too small or corrupted)\n",
-                  ctx->options.input_filename);
-        goto cleanup;
-    }
-
     /* Get file size using fseek/ftell (portable) */
     if (fseek(input_file, 0, SEEK_END) != 0) {
         LOG_ERROR("Error: Failed to seek in '%s': %s\n",
@@ -241,16 +381,13 @@ int load_wav_file(audio_fader_context_t *ctx, wav_header_t *header,
                   ctx->options.input_filename, strerror(errno));
         goto cleanup;
     }
-    rewind(input_file);
 
-    /* Validate header */
-    if (validate_wav_header(header) != 0) {
-        goto cleanup;
-    }
-
-    /* Skip to data chunk */
+    /* Parse RIFF chunks: fmt may be preceded by other chunks (JUNK/bext/LIST),
+     * and the data chunk may be preceded by chunks after fmt. */
     int32_t data_chunk_size;
-    if (skip_to_data_chunk(input_file, header, file_size, &data_chunk_size) != 0) {
+    long data_offset;
+    if (parse_wav_chunks(input_file, file_size, header,
+                         &data_chunk_size, &data_offset) != 0) {
         goto cleanup;
     }
 
@@ -301,6 +438,13 @@ int load_wav_file(audio_fader_context_t *ctx, wav_header_t *header,
     }
 
     /* Read audio data */
+    if (fseek(input_file, data_offset, SEEK_SET) != 0) {
+        LOG_ERROR("Error: Failed to seek to audio data in '%s'\n",
+                  ctx->options.input_filename);
+        free(data);
+        data = NULL;
+        goto cleanup;
+    }
     if (fread(data, (size_t)data_chunk_size, 1, input_file) != 1) {
         LOG_ERROR("Error: Failed to read audio data from '%s' (read error or corrupted file)\n",
                   ctx->options.input_filename);
@@ -325,16 +469,175 @@ cleanup:
  * File Writing
  * ============================================================================ */
 
-static void remove_output_if_created(const audio_fader_context_t *ctx,
-                                     int created_here) {
-    if (created_here) {
+static void discard_partial_output(const audio_fader_context_t *ctx,
+                                   int created_here, const char *temp_path) {
+    if (temp_path != NULL) {
+        remove(temp_path);
+    } else if (created_here) {
         remove(ctx->options.output_filename);
     }
+}
+
+/**
+ * Decide whether an existing output path should be replaced atomically.
+ *
+ * Only regular files and paths that do not exist yet get the temporary-file
+ * treatment. Devices, FIFOs, sockets, directories, and symlinks keep their
+ * previous direct-write semantics: replacing those with rename() would
+ * destroy the special file or the link rather than write through it.
+ */
+static int force_uses_atomic_replace(const char *output_path) {
+#ifdef _WIN32
+    DWORD attributes = GetFileAttributesA(output_path);
+    if (attributes != INVALID_FILE_ATTRIBUTES &&
+        (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        return 0;
+    }
+#else
+    struct stat entry;
+    if (lstat(output_path, &entry) == 0 && !S_ISREG(entry.st_mode)) {
+        return 0;
+    }
+#endif
+    (void)output_path;
+    return 1;
+}
+
+/**
+ * Open a temporary output file in the destination directory for --force.
+ *
+ * The destination is replaced only after the temporary file has been fully
+ * written and closed, so a failed write cannot truncate an existing output.
+ */
+static int create_temp_output(const char *output_path, char **temp_path_out,
+                              FILE **file_out) {
+    static const char suffix[] = ".audiofader.tmp";
+    size_t output_len = strlen(output_path);
+    size_t capacity;
+    char *candidate;
+    unsigned int attempt;
+#ifndef _WIN32
+    struct stat existing;
+    int preserve_mode = (stat(output_path, &existing) == 0 &&
+                         S_ISREG(existing.st_mode));
+
+    /* Renaming a temporary file only needs directory write permission. Probe
+     * the destination itself so --force does not bypass a read-only file's
+     * permissions that the old fopen("wb") path would have enforced. */
+    if (preserve_mode) {
+        int probe = open(output_path, O_WRONLY);
+        if (probe < 0) {
+            LOG_ERROR("Error: Cannot open output file '%s': %s\n",
+                      output_path, strerror(errno));
+            return 1;
+        }
+        close(probe);
+    }
+#endif
+
+    if (output_len > SIZE_MAX - sizeof(suffix) - 32) {
+        LOG_ERROR("Error: Output file name is too long\n");
+        return 1;
+    }
+    capacity = output_len + sizeof(suffix) + 32;
+    candidate = (char *)malloc(capacity);
+    if (candidate == NULL) {
+        LOG_ERROR("Error: Cannot allocate temporary output path (out of memory?)\n");
+        return 1;
+    }
+
+    for (attempt = 0; attempt < 200; attempt++) {
+        int written;
+        if (attempt == 0) {
+            written = snprintf(candidate, capacity, "%s%s", output_path, suffix);
+        } else {
+            written = snprintf(candidate, capacity, "%s%s.%u",
+                               output_path, suffix, attempt);
+        }
+        if (written < 0 || (size_t)written >= capacity) {
+            LOG_ERROR("Error: Output file name is too long\n");
+            free(candidate);
+            return 1;
+        }
+
+#ifdef _WIN32
+        if (output_path_exists(candidate) > 0) {
+            continue;
+        }
+        {
+            FILE *temp_file = fopen(candidate, "wb");
+            if (temp_file == NULL) {
+                LOG_ERROR("Error: Cannot create temporary output file '%s': %s\n",
+                          candidate, strerror(errno));
+                free(candidate);
+                return 1;
+            }
+            *temp_path_out = candidate;
+            *file_out = temp_file;
+            return 0;
+        }
+#else
+        {
+            int fd = open(candidate, O_CREAT | O_EXCL | O_WRONLY, 0666);
+            FILE *temp_file;
+            if (fd < 0) {
+                if (errno == EEXIST) {
+                    continue;
+                }
+                LOG_ERROR("Error: Cannot create temporary output file '%s': %s\n",
+                          candidate, strerror(errno));
+                free(candidate);
+                return 1;
+            }
+            if (preserve_mode) {
+                (void)fchmod(fd, existing.st_mode & 0777);
+            }
+            temp_file = fdopen(fd, "wb");
+            if (temp_file == NULL) {
+                int saved_errno = errno;
+                close(fd);
+                remove(candidate);
+                LOG_ERROR("Error: Cannot open temporary output file '%s': %s\n",
+                          candidate, strerror(saved_errno));
+                free(candidate);
+                return 1;
+            }
+            *temp_path_out = candidate;
+            *file_out = temp_file;
+            return 0;
+        }
+#endif
+    }
+
+    LOG_ERROR("Error: Cannot create a temporary output file for '%s'\n", output_path);
+    free(candidate);
+    return 1;
+}
+
+static int replace_output_file(const char *temp_path, const char *output_path) {
+#ifdef _WIN32
+    if (!MoveFileExA(temp_path, output_path,
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DWORD error = GetLastError();
+        LOG_ERROR("Error: Failed to replace output file '%s' (Windows error %lu)\n",
+                  output_path, (unsigned long)error);
+        return 1;
+    }
+#else
+    if (rename(temp_path, output_path) != 0) {
+        int saved_errno = errno;
+        LOG_ERROR("Error: Failed to replace output file '%s': %s\n",
+                  output_path, strerror(saved_errno));
+        return 1;
+    }
+#endif
+    return 0;
 }
 
 int write_output(audio_fader_context_t *ctx, wav_header_t *header,
                  const unsigned char *data, int data_size) {
     FILE *output_file = NULL;
+    char *temp_path = NULL;
     int created_here = 0;
 
     if (data == NULL || data_size <= 0) {
@@ -374,11 +677,16 @@ int write_output(audio_fader_context_t *ctx, wav_header_t *header,
         created_here = 1;
 #else
         /* Windows fallback: check-then-create (small race window). */
-        FILE *test_file = fopen(ctx->options.output_filename, "rb");
-        if (test_file != NULL) {
-            fclose(test_file);
-            LOG_ERROR("Error: Output file '%s' already exists\n", ctx->options.output_filename);
-            LOG_ERROR("       Use --force to overwrite existing files\n");
+        int exists = output_path_exists(ctx->options.output_filename);
+        if (exists != 0) {
+            if (exists > 0) {
+                LOG_ERROR("Error: Output file '%s' already exists\n",
+                          ctx->options.output_filename);
+                LOG_ERROR("       Use --force to overwrite existing files\n");
+            } else {
+                LOG_ERROR("Error: Cannot access output file '%s'\n",
+                          ctx->options.output_filename);
+            }
             return 1;
         }
 
@@ -391,11 +699,18 @@ int write_output(audio_fader_context_t *ctx, wav_header_t *header,
         created_here = 1;
 #endif
     } else {
-        output_file = fopen(ctx->options.output_filename, "wb");
-        if (output_file == NULL) {
-            LOG_ERROR("Error: Cannot open output file '%s': %s\n",
-                      ctx->options.output_filename, strerror(errno));
-            return 1;
+        if (force_uses_atomic_replace(ctx->options.output_filename)) {
+            if (create_temp_output(ctx->options.output_filename, &temp_path,
+                                   &output_file) != 0) {
+                return 1;
+            }
+        } else {
+            output_file = fopen(ctx->options.output_filename, "wb");
+            if (output_file == NULL) {
+                LOG_ERROR("Error: Cannot open output file '%s': %s\n",
+                          ctx->options.output_filename, strerror(errno));
+                return 1;
+            }
         }
     }
 
@@ -410,7 +725,8 @@ int write_output(audio_fader_context_t *ctx, wav_header_t *header,
     if (fwrite(header, sizeof(wav_header_t), 1, output_file) != 1) {
         LOG_ERROR("Error: Failed to write WAV header to '%s'\n", ctx->options.output_filename);
         fclose(output_file);
-        remove_output_if_created(ctx, created_here);
+        discard_partial_output(ctx, created_here, temp_path);
+        free(temp_path);
         return 1;
     }
 
@@ -419,7 +735,8 @@ int write_output(audio_fader_context_t *ctx, wav_header_t *header,
         LOG_ERROR("Error: Failed to write audio data to '%s' (%d bytes)\n",
                   ctx->options.output_filename, data_size);
         fclose(output_file);
-        remove_output_if_created(ctx, created_here);
+        discard_partial_output(ctx, created_here, temp_path);
+        free(temp_path);
         return 1;
     }
 
@@ -430,7 +747,8 @@ int write_output(audio_fader_context_t *ctx, wav_header_t *header,
             LOG_ERROR("Error: Failed to write WAV padding byte to '%s'\n",
                       ctx->options.output_filename);
             fclose(output_file);
-            remove_output_if_created(ctx, created_here);
+            discard_partial_output(ctx, created_here, temp_path);
+            free(temp_path);
             return 1;
         }
     }
@@ -438,8 +756,18 @@ int write_output(audio_fader_context_t *ctx, wav_header_t *header,
     if (fclose(output_file) != 0) {
         LOG_ERROR("Error: Failed to finalize output file '%s': %s\n",
                   ctx->options.output_filename, strerror(errno));
-        remove_output_if_created(ctx, created_here);
+        discard_partial_output(ctx, created_here, temp_path);
+        free(temp_path);
         return 1;
     }
+
+    if (temp_path != NULL) {
+        if (replace_output_file(temp_path, ctx->options.output_filename) != 0) {
+            remove(temp_path);
+            free(temp_path);
+            return 1;
+        }
+    }
+    free(temp_path);
     return 0;
 }

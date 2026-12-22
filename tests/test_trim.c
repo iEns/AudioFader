@@ -6,6 +6,12 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifndef _WIN32
+#include <signal.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
+
 #include "../common.h"
 #include "../audio_processing.h"
 #include "../options.h"
@@ -511,6 +517,55 @@ static void write_test_wav_fmt18(const char *path, const unsigned char *audio,
     fclose(f);
 }
 
+/* Canonical PCM WAV with an odd-sized JUNK chunk before the fmt chunk. */
+static void write_test_wav_with_leading_chunk(const char *path,
+                                              const unsigned char *audio,
+                                              int audio_size) {
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        return;
+    }
+
+    unsigned char riff[12];
+    memcpy(riff, "RIFF", 4);
+    put32le(riff + 4, 48 + audio_size);
+    memcpy(riff + 8, "WAVE", 4);
+    fwrite(riff, 1, sizeof(riff), f);
+
+    unsigned char junk[12];
+    memcpy(junk, "JUNK", 4);
+    put32le(junk + 4, 3);
+    memcpy(junk + 8, "abc", 3);
+    junk[11] = 0;
+    fwrite(junk, 1, sizeof(junk), f);
+
+    unsigned char fmt[24];
+    memcpy(fmt, "fmt ", 4);
+    put32le(fmt + 4, 16);
+    put16le(fmt + 8, 1);      /* PCM */
+    put16le(fmt + 10, 1);     /* mono */
+    put32le(fmt + 12, 8000);
+    put32le(fmt + 16, 16000);
+    put16le(fmt + 20, 2);     /* block align */
+    put16le(fmt + 22, 16);    /* bits per sample */
+    fwrite(fmt, 1, sizeof(fmt), f);
+
+    unsigned char dh[8];
+    memcpy(dh, "data", 4);
+    put32le(dh + 4, audio_size);
+    fwrite(dh, 1, sizeof(dh), f);
+    fwrite(audio, 1, (size_t)audio_size, f);
+    fclose(f);
+}
+
+static int load_test_wav(const char *path, wav_header_t *hdr,
+                         unsigned char **data, int *size) {
+    audio_fader_context_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.options.input_filename = path;
+    return load_wav_file(&ctx, hdr, data, size);
+}
+
 static void test_wav_load_data_offset(void) {
     /* Regression test: loader must return audio bytes, not header bytes.
      * Previously fread() ran from file offset 0 for standard WAVs, so the
@@ -646,6 +701,349 @@ static void test_fmt18_pcm_supported(void) {
     remove(path);
 }
 
+static void test_chunk_before_fmt(void) {
+    const char *path = "tests/tmp_leading_chunk.wav";
+    unsigned char audio[16];
+    wav_header_t hdr;
+    unsigned char *data = NULL;
+    int size = 0;
+
+    for (int i = 0; i < 8; i++) {
+        put16le(audio + (size_t)i * 2, (int16_t)(i * 1000 - 4000));
+    }
+    write_test_wav_with_leading_chunk(path, audio, sizeof(audio));
+
+    memset(&hdr, 0, sizeof(hdr));
+    int rc = load_test_wav(path, &hdr, &data, &size);
+    CHECK(rc == 0, "fmt chunk preceded by JUNK is accepted, got %d", rc);
+    if (rc == 0) {
+        CHECK(size == (int)sizeof(audio), "leading-chunk loaded size %d", size);
+        CHECK(memcmp(data, audio, sizeof(audio)) == 0,
+              "leading-chunk audio bytes match");
+        free(data);
+    }
+    remove(path);
+}
+
+static void test_riff_size_validation(void) {
+    const char *path = "tests/tmp_riff_bad.wav";
+    unsigned char audio[16];
+    unsigned char patch[4];
+    wav_header_t hdr;
+    unsigned char *data = NULL;
+    int size = 0;
+
+    for (int i = 0; i < 8; i++) {
+        put16le(audio + (size_t)i * 2, (int16_t)(i * 1000 - 4000));
+    }
+    write_test_wav(path, audio, sizeof(audio));
+
+    FILE *f = fopen(path, "r+b");
+    CHECK(f != NULL, "RIFF fixture opened for patching");
+    if (f == NULL) {
+        remove(path);
+        return;
+    }
+    put32le(patch, 4); /* RIFF chunk too small to contain WAVE */
+    fseek(f, 4, SEEK_SET);
+    fwrite(patch, 1, sizeof(patch), f);
+    fclose(f);
+
+    memset(&hdr, 0, sizeof(hdr));
+    int rc = load_test_wav(path, &hdr, &data, &size);
+    CHECK(rc != 0, "undersized RIFF chunk size rejected");
+    if (rc == 0) {
+        free(data);
+        data = NULL;
+    }
+
+    f = fopen(path, "r+b");
+    if (f != NULL) {
+        put32le(patch, 1000000); /* RIFF chunk larger than the file */
+        fseek(f, 4, SEEK_SET);
+        fwrite(patch, 1, sizeof(patch), f);
+        fclose(f);
+    }
+    memset(&hdr, 0, sizeof(hdr));
+    rc = load_test_wav(path, &hdr, &data, &size);
+    CHECK(rc != 0, "oversized RIFF chunk size rejected");
+    if (rc == 0) {
+        free(data);
+        data = NULL;
+    }
+
+    f = fopen(path, "r+b");
+    if (f != NULL) {
+        put32le(patch, (int32_t)(36 + (int)sizeof(audio)));
+        fseek(f, 4, SEEK_SET);
+        fwrite(patch, 1, sizeof(patch), f);
+        fclose(f);
+    }
+    memset(&hdr, 0, sizeof(hdr));
+    size = 0;
+    rc = load_test_wav(path, &hdr, &data, &size);
+    CHECK(rc == 0, "correct RIFF chunk size accepted, got %d", rc);
+    if (rc == 0) {
+        CHECK(size == (int)sizeof(audio), "repaired RIFF loaded size %d", size);
+        free(data);
+    }
+    remove(path);
+}
+
+static void test_trim_100_percent_full_scale_negative(void) {
+    wav_header_t hdr;
+    unsigned char b16[2];
+    unsigned char b24[3];
+    int first = -1, last = -1;
+
+    CHECK(calculate_threshold(2, MAX_TRIM_PERCENT) == INT16_MAX_MAGNITUDE,
+          "16-bit 100%% threshold uses full magnitude, got %d",
+          (int)calculate_threshold(2, MAX_TRIM_PERCENT));
+    CHECK(calculate_threshold(3, MAX_TRIM_PERCENT) == INT24_MAX_MAGNITUDE,
+          "24-bit 100%% threshold uses full magnitude, got %d",
+          (int)calculate_threshold(3, MAX_TRIM_PERCENT));
+
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.sample_rate = 8000;
+    hdr.num_channels = 1;
+    hdr.bits_per_sample = 16;
+    put16le(b16, (int16_t)-32768);
+    CHECK(find_trim_boundaries(&hdr, b16, (int)sizeof(b16),
+                               MAX_TRIM_PERCENT, MAX_TRIM_PERCENT,
+                               &first, &last) == 0,
+          "16-bit boundary scan succeeds");
+    CHECK(first == 1 && last == 0,
+          "16-bit full-scale negative sample trimmed at 100%% (got %d..%d)",
+          first, last);
+
+    hdr.bits_per_sample = 24;
+    put24le(b24, -8388608);
+    first = -1;
+    last = -1;
+    CHECK(find_trim_boundaries(&hdr, b24, (int)sizeof(b24),
+                               MAX_TRIM_PERCENT, MAX_TRIM_PERCENT,
+                               &first, &last) == 0,
+          "24-bit boundary scan succeeds");
+    CHECK(first == 1 && last == 0,
+          "24-bit full-scale negative sample trimmed at 100%% (got %d..%d)",
+          first, last);
+}
+
+static void test_api_guards(void) {
+    unsigned char buf[8] = {0};
+    int first = -1, last = -1;
+    wav_header_t hdr;
+    options_t opts;
+
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.sample_rate = 8000;
+    hdr.num_channels = 1;
+    hdr.bits_per_sample = 4;
+    CHECK(find_trim_boundaries(&hdr, buf, (int)sizeof(buf), 1.0, 1.0,
+                               &first, &last) != 0,
+          "find_trim_boundaries rejects unsupported bit depth");
+    CHECK(find_trim_boundaries(NULL, buf, (int)sizeof(buf), 1.0, 1.0,
+                               &first, &last) != 0,
+          "find_trim_boundaries rejects NULL header");
+
+    hdr.bits_per_sample = 12;
+    CHECK(apply_fade(&hdr, buf, (int)sizeof(buf), 1, FADE_DIRECTION_IN,
+                     FADE_CURVE_LINEAR) != 0,
+          "apply_fade rejects unsupported 12-bit depth");
+
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.sample_rate = 8000;
+    hdr.num_channels = 1;
+    hdr.bits_per_sample = 16;
+    hdr.subchunk2_size = 16000; /* 1000 ms */
+
+    memset(&opts, 0, sizeof(opts));
+    opts.fade_in = INT_MAX;
+    opts.fade_out = INT_MAX;
+    CHECK(validate_options_with_audio(&opts, &hdr) != 0,
+          "huge fade sum rejected without signed overflow");
+
+    memset(&opts, 0, sizeof(opts));
+    opts.pad_start = INT_MAX;
+    opts.pad_end = INT_MAX;
+    CHECK(validate_options_with_audio(&opts, &hdr) == 0,
+          "huge pad sum checked without signed overflow");
+}
+
+static void test_output_path_exists(void) {
+    const char *path = "tests/tmp_exists_probe.wav";
+
+    remove(path);
+    CHECK(output_path_exists(NULL) == -1, "NULL output path is invalid");
+    CHECK(output_path_exists(path) == 0, "nonexistent output path reported absent");
+
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL, "existence probe fixture created");
+    if (f != NULL) {
+        fwrite("x", 1, 1, f);
+        fclose(f);
+        CHECK(output_path_exists(path) == 1, "existing output path reported present");
+        remove(path);
+    }
+
+#ifndef _WIN32
+    if (symlink("/audiofader-nonexistent-target", path) == 0) {
+        CHECK(output_path_exists(path) == 1,
+              "dangling symlink reported as existing");
+        remove(path);
+    }
+    if (mkfifo(path, 0600) == 0) {
+        CHECK(output_path_exists(path) == 1,
+              "FIFO reported as existing without blocking");
+        remove(path);
+    }
+#endif
+    remove(path);
+}
+
+#ifndef _WIN32
+static void test_force_write_failure_preserves_output(void) {
+    const char *existing_path = "tests/tmp_force_existing.wav";
+    const char *fresh_path = "tests/tmp_force_new.wav";
+    const char *existing_temp = "tests/tmp_force_existing.wav.audiofader.tmp";
+    const char *fresh_temp = "tests/tmp_force_new.wav.audiofader.tmp";
+    unsigned char payload[4096];
+    wav_header_t hdr;
+    audio_fader_context_t ctx;
+    struct rlimit old_limit;
+    struct rlimit limited;
+    int limit_ok = 0;
+    int rc_existing = 1;
+    int rc_fresh = 1;
+
+    memset(payload, 0, sizeof(payload));
+    memset(&hdr, 0, sizeof(hdr));
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.options.force_overwrite = 1;
+    ctx.options.output_filename = existing_path;
+    remove(existing_path);
+    remove(fresh_path);
+    remove(existing_temp);
+    remove(fresh_temp);
+
+    FILE *f = fopen(existing_path, "wb");
+    if (f == NULL) {
+        CHECK(0, "force-failure fixture could not be created");
+        return;
+    }
+    fwrite("ORIGINAL", 1, 8, f);
+    fclose(f);
+
+    if (getrlimit(RLIMIT_FSIZE, &old_limit) == 0) {
+        limited = old_limit;
+        limited.rlim_cur = 512;
+        if (limited.rlim_max == RLIM_INFINITY || limited.rlim_max >= 512) {
+            limit_ok = 1;
+        }
+    }
+    CHECK(limit_ok, "RLIMIT_FSIZE available for forced-write failure test");
+
+    if (limit_ok) {
+        void (*old_handler)(int) = signal(SIGXFSZ, SIG_IGN);
+        if (setrlimit(RLIMIT_FSIZE, &limited) == 0) {
+            rc_existing = write_output(&ctx, &hdr, payload, (int)sizeof(payload));
+            ctx.options.output_filename = fresh_path;
+            rc_fresh = write_output(&ctx, &hdr, payload, (int)sizeof(payload));
+            (void)setrlimit(RLIMIT_FSIZE, &old_limit);
+        }
+        signal(SIGXFSZ, old_handler);
+    }
+
+    if (limit_ok) {
+        CHECK(rc_existing != 0, "forced write fails under file-size limit");
+        CHECK(output_path_exists(existing_path) == 1,
+              "failed forced write keeps the existing output path");
+        {
+            unsigned char old_bytes[8] = {0};
+            FILE *check = fopen(existing_path, "rb");
+            size_t count = (check != NULL) ? fread(old_bytes, 1, 8, check) : 0;
+            if (check != NULL) {
+                fclose(check);
+            }
+            CHECK(count == 8 && memcmp(old_bytes, "ORIGINAL", 8) == 0,
+                  "failed forced write preserves existing output contents");
+        }
+        CHECK(rc_fresh != 0, "forced write to new path fails under limit");
+        CHECK(output_path_exists(fresh_path) == 0,
+              "failed forced write leaves no partial new output");
+        CHECK(output_path_exists(existing_temp) == 0 &&
+              output_path_exists(fresh_temp) == 0,
+              "failed forced write removes temporary output files");
+    }
+
+    remove(existing_path);
+    remove(fresh_path);
+    remove(existing_temp);
+    remove(fresh_temp);
+}
+#else
+static void test_force_write_failure_preserves_output(void) {
+    /* Forcing a partial write portably is not practical on Windows. */
+}
+#endif
+
+#ifndef _WIN32
+static void test_force_preserves_symlink_output(void) {
+    const char *target_path = "tests/tmp_force_symlink_target.wav";
+    const char *link_path = "tests/tmp_force_symlink.wav";
+    unsigned char data[4] = {1, 2, 3, 4};
+    wav_header_t hdr;
+    audio_fader_context_t ctx;
+
+    remove(target_path);
+    remove(link_path);
+    FILE *f = fopen(target_path, "wb");
+    if (f == NULL) {
+        CHECK(0, "symlink target fixture could not be created");
+        return;
+    }
+    fwrite("ORIGINAL", 1, 8, f);
+    fclose(f);
+
+    if (symlink("tmp_force_symlink_target.wav", link_path) != 0) {
+        remove(target_path);
+        return;
+    }
+
+    memset(&hdr, 0, sizeof(hdr));
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.options.force_overwrite = 1;
+    ctx.options.output_filename = link_path;
+    CHECK(write_output(&ctx, &hdr, data, (int)sizeof(data)) == 0,
+          "forced write through symlink succeeds");
+
+    {
+        struct stat entry;
+        CHECK(lstat(link_path, &entry) == 0 && S_ISLNK(entry.st_mode),
+              "forced write keeps an existing output symlink");
+    }
+    {
+        FILE *check = fopen(target_path, "rb");
+        long target_size = -1;
+        if (check != NULL && fseek(check, 0, SEEK_END) == 0) {
+            target_size = ftell(check);
+        }
+        if (check != NULL) {
+            fclose(check);
+        }
+        CHECK(target_size == 48,
+              "forced write through symlink updates its target");
+    }
+
+    remove(link_path);
+    remove(target_path);
+}
+#else
+static void test_force_preserves_symlink_output(void) {
+    /* Symlink creation requires privileges on Windows. */
+}
+#endif
+
 static void test_help_not_treated_as_value(void) {
     audio_fader_context_t ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -661,7 +1059,9 @@ int main(void) {
         "sample_io_oob", "threshold_duration", "header_nonpcm",
         "pad_edge", "same_file", "exists_guard", "odd_pad",
         "fade_after_trim", "wav_offset", "long_duration", "invalid_geometry",
-        "preserve_input", "fmt18", "help_value"
+        "preserve_input", "fmt18", "help_value", "chunk_before_fmt",
+        "riff_size_validation", "trim_100_percent_negative", "api_guards",
+        "output_path_exists", "force_write_failure", "force_symlink_output"
     };
     void (*tests[])(void) = {
         test_sample_io_roundtrip, test_negative_peak_stops_trim,
@@ -674,7 +1074,11 @@ int main(void) {
         test_fade_after_trim_validation, test_wav_load_data_offset,
         test_long_duration_allowed, test_invalid_geometry_rejected,
         test_process_audio_preserves_input, test_fmt18_pcm_supported,
-        test_help_not_treated_as_value
+        test_help_not_treated_as_value, test_chunk_before_fmt,
+        test_riff_size_validation, test_trim_100_percent_full_scale_negative,
+        test_api_guards, test_output_path_exists,
+        test_force_write_failure_preserves_output,
+        test_force_preserves_symlink_output
     };
     size_t n = sizeof(tests) / sizeof(tests[0]);
     g_verbosity = VERBOSITY_QUIET; /* silence progress/log output during tests */

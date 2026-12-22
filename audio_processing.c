@@ -9,6 +9,8 @@
 
 #include "audio_processing.h"
 
+#include <math.h>
+
 /* ============================================================================
  * Sample I/O Functions
  * ============================================================================ */
@@ -119,9 +121,12 @@ int32_t calculate_threshold(int bytes_per_sample, double threshold_percent) {
     switch (bytes_per_sample) {
         /* 8-bit PCM is unsigned around silence 128: magnitude range is
          * 0..128 (sample 0 -> |-128|), not 0..127. */
-        case 1: max_value = 128; break;
-        case 2: max_value = INT16_MAX_SAMPLE; break;
-        case 3: max_value = INT24_MAX_SAMPLE; break;
+        case 1: max_value = INT8_MAX_MAGNITUDE; break;
+        /* 16/24-bit minimum samples have magnitude 2^15 / 2^23. Using the
+         * positive maximum here would leave negative full-scale samples
+         * above a 100% trim threshold. */
+        case 2: max_value = INT16_MAX_MAGNITUDE; break;
+        case 3: max_value = INT24_MAX_MAGNITUDE; break;
         case 4: max_value = INT32_MAX_SAMPLE; break;
     }
 
@@ -228,8 +233,28 @@ int find_trim_boundaries(const wav_header_t *header,
                          const unsigned char *buffer, int buffer_size,
                          double trim_start_percent, double trim_end_percent,
                          int *first_sample_index, int *last_sample_index) {
-    int bytes_per_sample = header->bits_per_sample / 8;
-    int total_samples = buffer_size / bytes_per_sample;
+    int bytes_per_sample;
+    int total_samples;
+
+    if (header == NULL || buffer == NULL || first_sample_index == NULL ||
+        last_sample_index == NULL || buffer_size <= 0 ||
+        (header->bits_per_sample != 8 && header->bits_per_sample != 16 &&
+         header->bits_per_sample != 24 && header->bits_per_sample != 32) ||
+        (header->num_channels != 1 && header->num_channels != 2) ||
+        header->sample_rate <= 0 ||
+        !isfinite(trim_start_percent) || !isfinite(trim_end_percent) ||
+        trim_start_percent < 0 || trim_start_percent > MAX_TRIM_PERCENT ||
+        trim_end_percent < 0 || trim_end_percent > MAX_TRIM_PERCENT) {
+        LOG_ERROR("Error: Invalid arguments for trim detection\n");
+        return 1;
+    }
+
+    bytes_per_sample = header->bits_per_sample / 8;
+    if (buffer_size % (bytes_per_sample * header->num_channels) != 0) {
+        LOG_ERROR("Error: Audio data is not aligned to frame boundaries\n");
+        return 1;
+    }
+    total_samples = buffer_size / bytes_per_sample;
 
     *first_sample_index = 0;
     *last_sample_index = total_samples;
@@ -321,11 +346,14 @@ int apply_fade(const wav_header_t *header, unsigned char *buffer,
         return 1;
     }
 
-    int bytes_per_sample = header->bits_per_sample / 8;
-    if (bytes_per_sample <= 0 || header->num_channels <= 0 || buffer_size <= 0) {
+    if ((header->bits_per_sample != 8 && header->bits_per_sample != 16 &&
+         header->bits_per_sample != 24 && header->bits_per_sample != 32) ||
+        (header->num_channels != 1 && header->num_channels != 2) ||
+        buffer_size <= 0) {
         LOG_ERROR("Error: Invalid audio geometry for fade\n");
         return 1;
     }
+    int bytes_per_sample = header->bits_per_sample / 8;
     int total_samples = buffer_size / bytes_per_sample;
 
     /* 64-bit channel multiplication: fade_samples can approach INT_MAX at
@@ -530,10 +558,12 @@ int validate_options_with_audio(const options_t *options, const wav_header_t *he
     LOG_VERBOSE("Audio duration: %d ms (%d samples at %d Hz)\n",
                 duration_ms, total_samples, sample_rate);
 
-    /* Check fade durations don't exceed audio length */
-    if (options->fade_in + options->fade_out > duration_ms) {
-        LOG_ERROR("Error: Combined fade duration (%d ms) exceeds audio length (%d ms)\n",
-                  options->fade_in + options->fade_out, duration_ms);
+    /* Check fade durations don't exceed audio length. Use 64-bit sums so
+     * direct API callers cannot overflow signed int. */
+    int64_t combined_fade_ms = (int64_t)options->fade_in + (int64_t)options->fade_out;
+    if (combined_fade_ms > duration_ms) {
+        LOG_ERROR("Error: Combined fade duration (%lld ms) exceeds audio length (%d ms)\n",
+                  (long long)combined_fade_ms, duration_ms);
         return 1;
     }
 
@@ -544,9 +574,9 @@ int validate_options_with_audio(const options_t *options, const wav_header_t *he
     }
 
     /* Check padding doesn't exceed reasonable limits */
-    int total_pad_ms = options->pad_start + options->pad_end;
+    int64_t total_pad_ms = (int64_t)options->pad_start + (int64_t)options->pad_end;
     if (total_pad_ms > MAX_DURATION_MS / 2) {
-        LOG_WARN("Total padding (%d ms) is very large\n", total_pad_ms);
+        LOG_WARN("Total padding (%lld ms) is very large\n", (long long)total_pad_ms);
     }
 
     return 0;

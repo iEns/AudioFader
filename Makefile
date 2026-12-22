@@ -102,16 +102,20 @@ endif
 # Targets
 # =============================================================================
 
-.PHONY: all clean debug release info install uninstall help check test
+.PHONY: all clean debug release info install uninstall help check test FORCE
 
 # Default target
 all: info $(TARGET)
 
-# Build the executable
-$(TARGET): $(SRCS) $(HDRS)
+# Build the executable. Always relink because CC/CFLAGS are not represented
+# in target timestamps; otherwise `make debug`, `make release`, or
+# `make CC=clang` would silently reuse a binary built with different flags.
+$(TARGET): $(SRCS) $(HDRS) FORCE
 	@echo "Building $(PROJECT) v$(VERSION) for $(PLATFORM) ($(BUILD_TYPE))..."
 	$(CC) $(CFLAGS) -o $(TARGET) $(SRCS) $(LDFLAGS)
 	@echo "Build complete: $(TARGET)"
+
+FORCE:
 
 # Debug build
 debug:
@@ -149,6 +153,10 @@ else
 endif
 	-$(RM) tests/test_trim tests/test_trim.exe
 	-$(RM) tests/tmp_io_test.wav tests/tmp_exists_guard.wav tests/tmp_odd_pad.wav tests/tmp_fmt18.wav
+	-$(RM) tests/tmp_leading_chunk.wav tests/tmp_riff_bad.wav tests/tmp_exists_probe.wav
+	-$(RM) tests/tmp_force_existing.wav tests/tmp_force_new.wav
+	-$(RM) tests/tmp_force_existing.wav.audiofader.tmp tests/tmp_force_new.wav.audiofader.tmp
+	-$(RM) tests/tmp_force_symlink_target.wav tests/tmp_force_symlink.wav
 	@echo "Clean complete."
 
 # Install to system

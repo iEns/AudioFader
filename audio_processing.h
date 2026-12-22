@@ -105,7 +105,7 @@ int find_last_above_threshold(const unsigned char *buffer, int buffer_size,
  * @param trim_end_percent End trim threshold percentage
  * @param first_sample_index Pointer to store first sample index
  * @param last_sample_index Pointer to store last sample index
- * @return 0 on success
+ * @return 0 on success, 1 on invalid arguments
  */
 int find_trim_boundaries(const wav_header_t *header,
                          const unsigned char *buffer, int buffer_size,

@@ -156,12 +156,16 @@ int main(int argc, char *argv[]) {
         /* Mirror the real output-file guard so a dry run predicts whether
          * the actual run would refuse to overwrite an existing file. */
         if (!ctx.options.force_overwrite) {
-            FILE *existing = fopen(ctx.options.output_filename, "rb");
-            if (existing != NULL) {
-                fclose(existing);
+            int exists = output_path_exists(ctx.options.output_filename);
+            if (exists > 0) {
                 LOG_ERROR("Error: Output file '%s' already exists\n",
                           ctx.options.output_filename);
                 LOG_ERROR("       Use --force to overwrite existing files\n");
+                return cleanup_and_exit(input_data, output_data, &ctx, 0, 1);
+            }
+            if (exists < 0) {
+                LOG_ERROR("Error: Cannot access output file '%s'\n",
+                          ctx.options.output_filename);
                 return cleanup_and_exit(input_data, output_data, &ctx, 0, 1);
             }
         }
